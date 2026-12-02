@@ -1,0 +1,10 @@
+/out/
+/vendor/
+/.aura/
+*.so
+*.dylib
+*.a
+*.o
+*.bin
+*~
+.DS_Store

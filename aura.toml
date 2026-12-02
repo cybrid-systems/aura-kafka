@@ -1,0 +1,16 @@
+# 草案：字段含义见 https://github.com/cybrid-systems/aura/issues/5694
+# 初始化阶段，包尚未实现，请勿当作可安装版本。
+
+[package]
+name = "aura-kafka"
+version = "0.0.0"
+aura = ">=0.3.9"
+license = "Apache-2.0"
+capabilities = ["network"]
+exports = ["aura-kafka"]
+
+# 经 aura_ext（https://github.com/cybrid-systems/aura/issues/5699）绑定 librdkafka。
+# 动态链接系统 librdkafka；应用须在 [allow-native] 中逐包允许本包。
+[native]
+abi = 1
+targets = ["linux-x86_64-gnu", "linux-arm64-gnu"]

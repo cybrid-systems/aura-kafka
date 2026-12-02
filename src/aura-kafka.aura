@@ -1,0 +1,7 @@
+; aura-kafka — Kafka 客户端
+; 初始化阶段，尚未实现。规范：https://github.com/cybrid-systems/aura/issues/5706
+;
+; 原生依赖：经 aura_ext（#5699）绑定 librdkafka，队列 fd 交给 fiber:wait-fd。
+; 计划导出：kafka:consumer、kafka:poll、kafka:commit、kafka:producer、kafka:send。
+
+(export)
