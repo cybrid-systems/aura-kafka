@@ -68,7 +68,23 @@
          (or (= p 3)
              (let ((offs (map (lambda (m) (field m 'offset)) (filter (lambda (m) (= p (field m 'partition))) got))))
                (and (equal? offs (sort offs <)) (loop (+ p 1)))))))
+(define zc (kafka:zero-copy?))
+(if zc
+    (check "value is the payload itself, not a copy (aura >= 0.3.9)"
+           (let ((m (car got))) (bytes? (field m 'value))))
+    (begin (display "skip zero-copy checks: host has no make_external_bytes") (newline)))
 (check "commit" (eq? #t (kafka:commit c1)))
+;; zero-copy release: once no value references a message, the host calls
+;; rd_kafka_message_destroy from the release callback, once per message.
+(define released-before (kafka:released))
+(set! got #f)
+(set! values #f)
+(gc-heap)
+(gc-heap)
+(define released-now (- (kafka:released) released-before))
+(if zc
+    (check (string-append "payload messages destroyed after gc (" (num->s released-now) ")")
+           (>= released-now 201)))
 (kafka:close c1)
 
 ;; the same group resumes after the committed offsets
@@ -92,6 +108,9 @@
 
 ;; closed handles are refused, not crashed on
 (check "poll on a closed consumer is an error" (try (begin (kafka:poll c2 1 0) #f) (catch (e) #t)))
+;; c2's payloads keep it open until they are released; drop them first
+(set! rest #f)
+(gc-heap)
 (kafka:close producer)
 (if mock (kafka:close mock))
 (if (= fails 0) (display "ALL PASSED") (begin (display fails) (display " FAILED")))
