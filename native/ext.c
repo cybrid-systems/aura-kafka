@@ -3,8 +3,12 @@
  * Exports (owner prefix "aura-kafka"):
  *   version        () -> String                 librdkafka version string
  *   consumer_new   (String String) -> Handle    conf "k=v" lines, topics "a,b"
- *   poll           (Handle Int Int) -> String   up to max messages, packed (see below);
- *                                               FIBER_AWARE: waits on the queue fd with wait_fd
+ *   poll_msgs      (Handle Int Int) -> List     up to max messages, one vector each
+ *                                               (see below); FIBER_AWARE: waits on the
+ *                                               queue fd with wait_fd
+ *   poll           (Handle Int Int) -> String   the same batch packed into one byte string
+ *                                               (hosts without make_list / make_external_bytes)
+ *   released       () -> Int                    messages destroyed by a payload release
  *   commit         (Handle) -> Int              synchronous commit of consumed offsets; BLOCKING
  *   producer_new   (String) -> Handle
  *   send           (Handle String Opaque Opaque) -> Int   topic key value (string, bytes or #f)
@@ -18,15 +22,21 @@
  *
  * A handle is closed by c-close! (consumer_close + destroy, or flush + destroy).
  *
- * poll returns one byte string (see aura#5842 for why not bytes):
+ * poll_msgs returns a list of #(err partition offset timestamp-ms topic key value).
+ * value is the payload as zero-copy bytes (make_external_bytes): Aura reads
+ * librdkafka's buffer in place and the host calls rd_kafka_message_destroy
+ * from the release callback, exactly once, when the bytes value becomes
+ * unreachable. key is a copied bytes value; a null key or value is #f; for
+ * err != 0 value is the error string and the message is destroyed at once.
+ *
+ * poll returns one byte string:
  *   u32 count, then per message:
  *   i32 err, i32 partition, i64 offset, i64 timestamp-ms,
  *   u32 topic-len, topic, i32 key-len (-1 null), key, i32 value-len (-1 null), value
  * all big-endian. For err != 0 the value is the error string.
  *
- * The host API has no zero-copy external bytes constructor and no vector
- * constructor for mixed values (aura#5841), so a batch is copied once into
- * one bytes value and split in Aura.
+ * It is the fallback for hosts older than aura#5841 / aura#5842: the batch
+ * is copied once into one bytes value and split in Aura.
  */
 #define _POSIX_C_SOURCE 200809L
 #include "aura_ext.h"
@@ -35,6 +45,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <stdatomic.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -51,6 +62,9 @@ typedef struct kclient {
     int consumer;
     atomic_long delivered;
     atomic_long failed;
+    /* 1 for the handle + 1 per zero-copy payload still alive: librdkafka
+     * must not be destroyed while the application holds its messages. */
+    atomic_long refs;
 } kclient;
 
 static aura_v errorf(const char* prefix, const char* detail) {
@@ -96,6 +110,20 @@ static rd_kafka_conf_t* parse_conf(const char* text, size_t len, char* err, size
     return conf;
 }
 
+static void client_unref(kclient* k) {
+    if (atomic_fetch_sub(&k->refs, 1) != 1)
+        return;
+    rd_kafka_destroy(k->rk);
+    if (k->pipefd[0] >= 0)
+        close(k->pipefd[0]);
+    if (k->pipefd[1] >= 0)
+        close(k->pipefd[1]);
+    free(k);
+}
+
+/* c-close!: leave the group (or flush). rd_kafka_destroy waits for every
+ * message the application still holds, so it runs when the last zero-copy
+ * payload is released — here when none is alive. */
 static void close_client(void* ptr) {
     kclient* k = (kclient*)ptr;
     if (!k)
@@ -103,16 +131,12 @@ static void close_client(void* ptr) {
     if (k->consumer) {
         if (k->queue)
             rd_kafka_queue_destroy(k->queue);
+        k->queue = 0;
         rd_kafka_consumer_close(k->rk);
     } else {
         rd_kafka_flush(k->rk, 5000);
     }
-    rd_kafka_destroy(k->rk);
-    if (k->pipefd[0] >= 0)
-        close(k->pipefd[0]);
-    if (k->pipefd[1] >= 0)
-        close(k->pipefd[1]);
-    free(k);
+    client_unref(k);
 }
 
 static kclient* client_arg(aura_v v) {
@@ -178,6 +202,7 @@ static aura_v k_consumer_new(const aura_v* args, size_t nargs) {
         return errorf("consumer: out of memory", 0);
     }
     k->pipefd[0] = k->pipefd[1] = -1;
+    atomic_init(&k->refs, 1);
     k->consumer = 1;
     k->rk = rd_kafka_new(RD_KAFKA_CONSUMER, conf, err, sizeof err);
     if (!k->rk) {
@@ -260,21 +285,26 @@ static void put_blob(outbuf* o, const void* data, size_t len, int null) {
     put(o, data, len);
 }
 
-static aura_v k_poll(const aura_v* args, size_t nargs) {
+/* Up to max messages from the consumer queue, waiting up to timeout-ms on
+ * the wake-up pipe. Returns 0 and fills *out / *count, or -1 with *err set. */
+static int fetch_batch(const aura_v* args, size_t nargs, const char* who, rd_kafka_message_t*** out,
+                       ssize_t* count, aura_v* err) {
     kclient* k;
     int64_t max = 0, timeout = 0;
     rd_kafka_message_t** msgs;
-    ssize_t n, i;
-    outbuf o = {0, 0, 0, 0};
-    aura_v result;
+    ssize_t n;
     if (nargs != 3 || !(k = client_arg(args[0])) || !k->consumer || g_host->as_int(args[1], &max) != 0 ||
-        g_host->as_int(args[2], &timeout) != 0 || max < 1)
-        return errorf("poll: expected consumer, max >= 1, timeout-ms", 0);
+        g_host->as_int(args[2], &timeout) != 0 || max < 1) {
+        *err = errorf(who, "expected consumer, max >= 1, timeout-ms");
+        return -1;
+    }
     if (max > 100000)
         max = 100000;
     msgs = malloc(sizeof *msgs * (size_t)max);
-    if (!msgs)
-        return errorf("poll: out of memory", 0);
+    if (!msgs) {
+        *err = errorf(who, "out of memory");
+        return -1;
+    }
     /* Drain the wake-up pipe before looking at the queue: librdkafka writes
      * it when the queue goes from empty to non-empty, so a message that
      * lands after this read writes it again and wait_fd sees it. */
@@ -284,15 +314,116 @@ static aura_v k_poll(const aura_v* args, size_t nargs) {
         int rc = g_host->wait_fd(k->pipefd[0], AURA_EXT_FD_READ, timeout);
         if (rc == AURA_EXT_ECANCELED) {
             free(msgs);
-            return errorf("poll: cancelled", 0);
+            *err = errorf(who, "cancelled");
+            return -1;
         }
         drain_pipe(k->pipefd[0]);
         n = rd_kafka_consume_batch_queue(k->queue, 0, msgs, (size_t)max);
     }
     if (n < 0) {
         free(msgs);
-        return errorf("poll", rd_kafka_err2str(rd_kafka_last_error()));
+        *err = errorf(who, rd_kafka_err2str(rd_kafka_last_error()));
+        return -1;
     }
+    *out = msgs;
+    *count = n;
+    return 0;
+}
+
+static atomic_long g_released;
+
+typedef struct payload_ref {
+    rd_kafka_message_t* m;
+    kclient* k;
+} payload_ref;
+
+static void release_message(void* cookie) {
+    payload_ref* r = (payload_ref*)cookie;
+    rd_kafka_message_destroy(r->m);
+    atomic_fetch_add(&g_released, 1);
+    client_unref(r->k);
+    free(r);
+}
+
+static int has_zero_copy(void) {
+    return g_host->size >= offsetof(aura_host_api, make_list) + sizeof(void*) && g_host->make_list != 0 &&
+           g_host->make_vector != 0 && g_host->make_external_bytes != 0;
+}
+
+/* One message as #(err partition offset timestamp topic key value). Takes
+ * ownership of m: the payload's release destroys it, or it is destroyed here. */
+static aura_v message_vector(kclient* k, rd_kafka_message_t* m) {
+    aura_v f[7];
+    rd_kafka_timestamp_type_t tstype;
+    const char* topic = m->rkt ? rd_kafka_topic_name(m->rkt) : "";
+    f[0] = g_host->make_int((int64_t)m->err);
+    f[1] = g_host->make_int((int64_t)m->partition);
+    f[2] = g_host->make_int((int64_t)m->offset);
+    f[3] = g_host->make_int((int64_t)rd_kafka_message_timestamp(m, &tstype));
+    f[4] = g_host->make_string(topic, strlen(topic));
+    f[5] = m->key ? g_host->make_bytes((const uint8_t*)m->key, m->key_len) : (aura_v)AURA_V_FALSE;
+    if (m->err) {
+        const char* es = rd_kafka_message_errstr(m);
+        f[6] = g_host->make_string(es, strlen(es));
+        rd_kafka_message_destroy(m);
+    } else if (m->payload == 0) {
+        f[6] = (aura_v)AURA_V_FALSE;
+        rd_kafka_message_destroy(m);
+    } else {
+        payload_ref* r = malloc(sizeof *r);
+        if (r == 0) {
+            f[6] = g_host->make_bytes((const uint8_t*)m->payload, m->len);
+            rd_kafka_message_destroy(m);
+        } else {
+            r->m = m;
+            r->k = k;
+            atomic_fetch_add(&k->refs, 1);
+            /* make_external_bytes calls release(r) itself when it fails. */
+            f[6] = g_host->make_external_bytes((const uint8_t*)m->payload, m->len, release_message, r);
+        }
+    }
+    return g_host->make_vector(f, 7);
+}
+
+static aura_v k_poll_msgs(const aura_v* args, size_t nargs) {
+    rd_kafka_message_t** msgs = 0;
+    ssize_t n = 0, i;
+    aura_v err = 0;
+    aura_v* rows;
+    aura_v result;
+    if (!has_zero_copy())
+        return errorf("poll_msgs", "host has no make_list / make_external_bytes (needs aura >= 0.3.9)");
+    if (fetch_batch(args, nargs, "poll_msgs", &msgs, &n, &err) != 0)
+        return err;
+    rows = malloc(sizeof *rows * (size_t)(n > 0 ? n : 1));
+    if (!rows) {
+        for (i = 0; i < n; ++i)
+            rd_kafka_message_destroy(msgs[i]);
+        free(msgs);
+        return errorf("poll_msgs", "out of memory");
+    }
+    for (i = 0; i < n; ++i)
+        rows[i] = message_vector(client_arg(args[0]), msgs[i]);
+    free(msgs);
+    result = g_host->make_list(rows, (size_t)n);
+    free(rows);
+    return result;
+}
+
+static aura_v k_released(const aura_v* args, size_t nargs) {
+    (void)args;
+    (void)nargs;
+    return g_host->make_int((int64_t)atomic_load(&g_released));
+}
+
+static aura_v k_poll(const aura_v* args, size_t nargs) {
+    rd_kafka_message_t** msgs = 0;
+    ssize_t n = 0, i;
+    outbuf o = {0, 0, 0, 0};
+    aura_v result;
+    aura_v err = 0;
+    if (fetch_batch(args, nargs, "poll", &msgs, &n, &err) != 0)
+        return err;
     put32(&o, (uint32_t)n);
     for (i = 0; i < n; ++i) {
         rd_kafka_message_t* m = msgs[i];
@@ -318,8 +449,8 @@ static aura_v k_poll(const aura_v* args, size_t nargs) {
         free(o.p);
         return errorf("poll: out of memory", 0);
     }
-    /* make_bytes returns a host blob id, not an Aura bytes value (aura#5842),
-     * so the batch travels as a byte string; Aura turns it into bytes. */
+    /* A byte string, so hosts without first-class make_bytes read it too;
+     * Aura turns it into bytes. */
     result = g_host->make_string((const char*)o.p, o.len);
     free(o.p);
     return result;
@@ -364,6 +495,7 @@ static aura_v k_producer_new(const aura_v* args, size_t nargs) {
         return errorf("producer: out of memory", 0);
     }
     k->pipefd[0] = k->pipefd[1] = -1;
+    atomic_init(&k->refs, 1);
     rd_kafka_conf_set_dr_msg_cb(conf, dr_cb);
     rd_kafka_conf_set_opaque(conf, k);
     k->rk = rd_kafka_new(RD_KAFKA_PRODUCER, conf, err, sizeof err);
@@ -575,6 +707,9 @@ int aura_ext_init(const aura_host_api* host, void (*reg)(const aura_prim_desc*))
     g_host = host;
     publish(reg, "version", "() -> String", 0, AURA_EXT_PURE, k_version);
     publish(reg, "consumer_new", "(String String) -> Handle:kafka", AURA_EXT_EFFECT_NETWORK, 0, k_consumer_new);
+    publish(reg, "poll_msgs", "(Handle:kafka Int Int) -> List", AURA_EXT_EFFECT_NETWORK, AURA_EXT_FIBER_AWARE,
+            k_poll_msgs);
+    publish(reg, "released", "() -> Int", 0, 0, k_released);
     publish(reg, "poll", "(Handle:kafka Int Int) -> String", AURA_EXT_EFFECT_NETWORK, AURA_EXT_FIBER_AWARE,
             k_poll);
     publish(reg, "commit", "(Handle:kafka) -> Int", AURA_EXT_EFFECT_NETWORK, AURA_EXT_BLOCKING, k_commit);

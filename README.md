@@ -75,20 +75,26 @@ AURA_KAFKA_BENCH=1 ./run-tests.sh               # 再加 10 万条 × 1 KiB 吞�
 
 `run-tests.sh` 会在临时目录建一个依赖本仓库（path 依赖 + `[allow-native]`）的应用再运行测试。CI 跑 mock 集群和 Kafka 3.7 / 3.9 两个 broker。
 
-10 万条 × 1 KiB，mock 集群 64 分区，解释器（x86-64，8 核，Aura main 4036d23b1）：
+10 万条 × 1 KiB，mock 集群 64 分区，解释器（x86-64，8 核，Aura main ab9f0566a）：
 
 | 阶段 | 耗时 | 吞吐 | 每条 |
 |---|---|---|---|
-| 生产（send + flush） | 7.1 s | 1.4 万条/s | 71 µs |
-| 消费 + 拆成 alist | 28.4 s | 3.5 千条/s | 284 µs |
-| 只算 poll 边界（原生取消息 + 打包 + 一次字符串拷贝） | 1.1 s | 8.9 万条/s | 11.3 µs |
+| 生产（send + flush） | 5.5 s | 1.8 万条/s | 55 µs |
+| 消费 + 转 alist（零拷贝 value） | 1.6 s | 6.3 万条/s | 16.0 µs |
+| 只算 poll 边界（旧的打包路径，对照） | 1.1 s | 8.9 万条/s | 11.2 µs |
 
-时间主要花在 Aura 侧逐字段拆分（解释器每次调用约 2 µs，见 [aura#5838](https://github.com/cybrid-systems/aura/issues/5838)）。
+`poll` 直接返回消息向量列表（[aura#5841](https://github.com/cybrid-systems/aura/issues/5841)），消息体是 `make_external_bytes` 包着的 librdkafka 缓冲区，不拷贝；Aura 侧 bytes 被回收时 release 回调才调用 `rd_kafka_message_destroy`（[aura#5842](https://github.com/cybrid-systems/aura/issues/5842)）。旧版逐字段拆包是 284 µs/条。
+
+### 所有权
+
+- 消息 value 引用 librdkafka 内部缓冲区，存活期由 Aura GC 决定；长期持有 value 会让对应消息一直占用 librdkafka 内存。需要长期保存时请复制一份。
+- `kafka:close` 不会等未释放的消息：客户端引用计数归零（最后一条消息被回收）后才真正 `rd_kafka_destroy`。
+- `kafka:released` 返回已释放的消息数，便于排查泄漏。
+- host 不支持 `make_external_bytes` 的旧版 Aura 上自动退回打包路径。
 
 ## 现有限制
 
-- 消息体不是零拷贝：host API 的 `make_bytes` 返回的是 blob 编号而不是 Aura bytes，也没有带 release 回调的外部 bytes 构造（[aura#5842](https://github.com/cybrid-systems/aura/issues/5842)）。现在一批消息打包成一个字节串返回，Aura 侧再拆；bytes 类型的 key / value 发送时先转十六进制。
-- 不能直接返回消息向量：host API 没有混合值 vector / list 构造（[aura#5841](https://github.com/cybrid-systems/aura/issues/5841)）。
+- bytes 类型的 key / value 发送时先转十六进制。
 - 还没有预编译 / 签名的原生制品，需要本地编译；包管理器也还不会把解包后的原生库路径交给 `ext:load`，所以用 `AURA_KAFKA_EXT` 指定。
 - mock 集群每个分区最多保留 5 MiB，超过会丢最早的消息；离开消费组的成员要等 session 超时才被移除（测试里设了 `session.timeout.ms=6000`）。
 

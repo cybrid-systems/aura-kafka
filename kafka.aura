@@ -14,6 +14,14 @@
 ;                                 value (key/value are bytes or #f); a
 ;                                 consumer error comes as ((error . code)
 ;                                 (message . text) ...).
+;                                 value is zero-copy: the bytes read
+;                                 librdkafka's buffer in place, and the
+;                                 message is destroyed (rd_kafka_message_destroy)
+;                                 once, when the value is no longer reachable.
+;                                 Keep the bytes (or a bytes-slice of them) as
+;                                 long as you need them; (bytes-append v) makes
+;                                 a copy that does not hold the message.
+;   (kafka:released)              messages destroyed by that release so far
 ;   (kafka:commit c)              synchronous commit (BLOCKING: runs on the
 ;                                 offload pool from a scheduler fiber)
 ;   (kafka:producer conf)
@@ -22,7 +30,7 @@
 ;   (kafka:delivered p) (kafka:failed p)  delivery report counts
 ;   (kafka:close h)               close a consumer or producer
 ;   (kafka:version)               librdkafka version
-;   (kafka:poll-raw c max ms)     the packed batch as bytes, not split
+;   (kafka:poll-raw c max ms)     the packed batch as bytes (one copy), not split
 ;   (kafka:batch-count batch)     messages in a packed batch
 ;   (kafka:unpack batch)          split a packed batch into message alists
 ;
@@ -37,13 +45,14 @@
 (export kafka:load kafka:consumer kafka:poll kafka:commit kafka:producer kafka:send
         kafka:flush kafka:delivered kafka:failed kafka:close kafka:version kafka:unpack
         kafka:mock-cluster kafka:mock-bootstraps kafka:mock-topic kafka:queue-fd
-        kafka:poll-raw kafka:batch-count)
+        kafka:poll-raw kafka:batch-count kafka:released)
 
 (define ext #f)    ; alist name → procedure once loaded
 
 (define ext-names
   (list "version" "consumer_new" "poll" "commit" "producer_new" "send" "flush"
-        "delivered" "failed" "queue_fd" "mock_cluster" "mock_bootstraps" "mock_topic"))
+        "delivered" "failed" "queue_fd" "mock_cluster" "mock_bootstraps" "mock_topic"
+        "poll_msgs" "released"))
 
 (define (default-path)
   (let ((p (getenv "AURA_KAFKA_EXT")))
@@ -99,11 +108,38 @@
   (let ((k (part key 1 2)) (v (part value 4 8)))
     (check ((fn "send") p topic (car k) (car v) (+ (cdr k) (cdr v))))))
 
-; the native part returns the packed batch as a byte string (aura#5842)
+; packed batch as a byte string: the fallback for hosts before aura#5841
 (define (kafka:poll-raw c max timeout-ms)
   (let ((raw (check ((fn "poll") c max timeout-ms))))
     (if (string? raw) (string->bytes raw) raw)))
-(define (kafka:poll c max timeout-ms) (kafka:unpack (kafka:poll-raw c max timeout-ms)))
+
+; #(err partition offset timestamp topic key value) → message alist
+(define (msg->alist v)
+  (if (= (vector-ref v 0) 0)
+      (list (cons 'topic (vector-ref v 4)) (cons 'partition (vector-ref v 1))
+            (cons 'offset (vector-ref v 2)) (cons 'timestamp (vector-ref v 3))
+            (cons 'key (vector-ref v 5)) (cons 'value (vector-ref v 6)))
+      (list (cons 'error (vector-ref v 0)) (cons 'message (vector-ref v 6))
+            (cons 'topic (vector-ref v 4)) (cons 'partition (vector-ref v 1)))))
+
+; 'unknown until the first poll; #f when the host has no make_list /
+; make_external_bytes (or the native part has no poll_msgs)
+(define zero-copy 'unknown)
+
+(define (kafka:poll c max timeout-ms)
+  (if (not zero-copy)
+      (kafka:unpack (kafka:poll-raw c max timeout-ms))
+      (let ((f (fn "poll_msgs")))
+        (if (error? f)
+            (begin (set! zero-copy #f) (kafka:poll c max timeout-ms))
+            (let ((r (f c max timeout-ms)))
+              (if (and (error? r) (eq? zero-copy 'unknown)
+                       (string-contains? (error-message-of r) "host has no make_list"))
+                  (begin (set! zero-copy #f) (kafka:poll c max timeout-ms))
+                  (begin (set! zero-copy #t) (map msg->alist (check r)))))))))
+
+(define (kafka:released)
+  (let ((f (fn "released"))) (if (error? f) 0 (check (f)))))
 (define (kafka:batch-count b) (u32 b 0))
 
 ; ── batch layout (big-endian, see native/ext.c) ─────────────────────
