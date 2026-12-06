@@ -1,0 +1,98 @@
+; tests/client_test.aura — producer / consumer / commit / fibers against
+; librdkafka's in-process mock cluster, or a real broker when
+; KAFKA_BOOTSTRAP is set (CI runs it against Kafka 3.x).
+(require "std/bytes" all:)
+(require "std/string" all:)
+(require "aura-kafka/kafka" all:)
+
+(define fails 0)
+(define (check name ok) (display (if ok "ok   " "FAIL ")) (display name) (newline) (unless ok (set! fails (+ fails 1))))
+(define (num->s n) (number->string n))
+
+(kafka:load)
+(display "librdkafka ") (display (kafka:version)) (newline)
+
+(define real (let ((v (getenv "KAFKA_BOOTSTRAP"))) (and v (not (string=? v "")) v)))
+(define mock (if real #f (kafka:mock-cluster 1)))
+(define boot (if real real (kafka:mock-bootstraps mock)))
+(define run-id (num->s (monotonic-ms)))
+(define topic (string-append "aura-kafka-t-" run-id))
+(if mock (kafka:mock-topic mock topic 3))
+(define base (list (cons "bootstrap.servers" boot)))
+(define (consumer group)
+  (kafka:consumer (append base (list (cons "group.id" group) (cons "auto.offset.reset" "earliest")
+                                     ; the mock cluster keeps a departed member until its
+                                     ; session times out, even after LeaveGroup
+                                     (cons "session.timeout.ms" "6000") (cons "heartbeat.interval.ms" "500")
+                                     (cons "allow.auto.create.topics" "true")))
+                  (list topic)))
+(define producer (kafka:producer (append base (list (cons "linger.ms" "5")))))
+
+(define (produce from to)
+  (let loop ((i from))
+    (when (< i to)
+      (kafka:send producer topic (string-append "k" (num->s i)) (string-append "v" (num->s i)))
+      (loop (+ i 1)))))
+
+;; first send creates the topic on a real broker; wait for every delivery
+(produce 0 200)
+(check "flush leaves nothing queued" (= 0 (kafka:flush producer 30000)))
+(check "200 delivered, 0 failed" (and (= 200 (kafka:delivered producer)) (= 0 (kafka:failed producer))))
+(kafka:send producer topic #f (string->bytes "bytes-value"))
+(kafka:send producer topic (string->bytes "bytes-key") #f)
+(kafka:flush producer 30000)
+
+(define (drain c want max-ms)
+  (let ((t0 (monotonic-ms)))
+    (let loop ((acc (list)) (n 0))
+      (if (or (>= n want) (> (- (monotonic-ms) t0) max-ms))
+          (reverse acc)
+          (let ((ms (filter (lambda (m) (not (assq 'error m))) (kafka:poll c 500 200))))
+            (loop (append (reverse ms) acc) (+ n (length ms))))))))
+(define (field m k) (cdr (assq k m)))
+(define (text x) (if (bytes? x) (bytes->string x) x))
+
+(define c1 (consumer (string-append "g-" run-id)))
+(define got (drain c1 202 30000))
+(check "consumed all 202" (= 202 (length got)))
+(define values (map (lambda (m) (text (field m 'value))) got))
+(check "every v0..v199 exactly once"
+       (let loop ((i 0)) (or (= i 200) (and (= 1 (length (filter (lambda (v) (equal? v (string-append "v" (num->s i)))) values))) (loop (+ i 1))))))
+(check "null key with bytes value"
+       (pair? (filter (lambda (m) (and (not (field m 'key)) (equal? (text (field m 'value)) "bytes-value"))) got)))
+(check "bytes key with null value"
+       (pair? (filter (lambda (m) (and (equal? (text (field m 'key)) "bytes-key") (not (field m 'value)))) got)))
+(check "message shape" (let ((m (car got))) (and (equal? (field m 'topic) topic) (<= 0 (field m 'partition) 2) (>= (field m 'offset) 0) (bytes? (field m 'value)))))
+(check "per-partition offsets increase"
+       (let loop ((p 0))
+         (or (= p 3)
+             (let ((offs (map (lambda (m) (field m 'offset)) (filter (lambda (m) (= p (field m 'partition))) got))))
+               (and (equal? offs (sort offs <)) (loop (+ p 1)))))))
+(check "commit" (eq? #t (kafka:commit c1)))
+(kafka:close c1)
+
+;; the same group resumes after the committed offsets
+(produce 200 205)
+(kafka:flush producer 30000)
+(define c2 (consumer (string-append "g-" run-id)))
+(define rest (drain c2 5 30000))
+(check "group resumes after commit: only v200..v204"
+       (equal? (sort (map (lambda (m) (text (field m 'value))) rest) string<?) (list "v200" "v201" "v202" "v203" "v204")))
+
+;; a fiber waiting in poll does not hold up another fiber
+(define waiter (fiber:spawn (lambda () (length (kafka:poll c2 10 1000)))))
+(define ticker (fiber:spawn (lambda () (let loop ((i 0)) (if (= i 20) i (begin (fiber:sleep 10) (loop (+ i 1))))))))
+(define t0 (monotonic-ms))
+(define ticks (fiber:join ticker))
+(define tick-ms (- (monotonic-ms) t0))
+(define polled (fiber:join waiter))
+(display "heartbeat ") (write (list 'ticks ticks 'ms tick-ms 'polled polled)) (newline)
+(check "heartbeat fiber runs while another fiber waits in poll" (and (= ticks 20) (< tick-ms 900) (= polled 0)))
+(kafka:close c2)
+
+;; closed handles are refused, not crashed on
+(check "poll on a closed consumer is an error" (try (begin (kafka:poll c2 1 0) #f) (catch (e) #t)))
+(kafka:close producer)
+(if mock (kafka:close mock))
+(if (= fails 0) (display "ALL PASSED") (begin (display fails) (display " FAILED")))
+(newline)

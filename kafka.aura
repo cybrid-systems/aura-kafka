@@ -1,0 +1,146 @@
+; aura-kafka/kafka — Kafka client over librdkafka through aura_ext (#5706)
+;
+;   (kafka:load [path])           load the native part once; default path is
+;                                 $AURA_KAFKA_EXT or native/libaura_kafka_ext.so
+;   (kafka:consumer conf topics)  conf: alist of ("key" . "value") librdkafka
+;                                 properties (group.id, bootstrap.servers, ...);
+;                                 topics: list of strings. Offsets are committed
+;                                 by kafka:commit (enable.auto.commit defaults
+;                                 to false; set it in conf to change that).
+;   (kafka:poll c max timeout-ms) → list of messages, at most max. Waits on the
+;                                 consumer queue's fd with wait_fd: the fiber
+;                                 parks, the worker is free. A message is an
+;                                 alist: topic partition offset timestamp key
+;                                 value (key/value are bytes or #f); a
+;                                 consumer error comes as ((error . code)
+;                                 (message . text) ...).
+;   (kafka:commit c)              synchronous commit (BLOCKING: runs on the
+;                                 offload pool from a scheduler fiber)
+;   (kafka:producer conf)
+;   (kafka:send p topic key value) key/value: string, bytes or #f
+;   (kafka:flush p timeout-ms)    → messages still queued (BLOCKING)
+;   (kafka:delivered p) (kafka:failed p)  delivery report counts
+;   (kafka:close h)               close a consumer or producer
+;   (kafka:version)               librdkafka version
+;   (kafka:poll-raw c max ms)     the packed batch as bytes, not split
+;   (kafka:batch-count batch)     messages in a packed batch
+;   (kafka:unpack batch)          split a packed batch into message alists
+;
+; Test helpers: (kafka:mock-cluster brokers) → mock, (kafka:mock-bootstraps m),
+; (kafka:mock-topic m topic partitions) — librdkafka's in-process mock cluster.
+
+(require "std/bytes" all:)
+(require "std/ffi" all:)
+(require "std/string" all:)
+(require "std/crypto" all:)
+
+(export kafka:load kafka:consumer kafka:poll kafka:commit kafka:producer kafka:send
+        kafka:flush kafka:delivered kafka:failed kafka:close kafka:version kafka:unpack
+        kafka:mock-cluster kafka:mock-bootstraps kafka:mock-topic kafka:queue-fd
+        kafka:poll-raw kafka:batch-count)
+
+(define ext #f)    ; alist name → procedure once loaded
+
+(define ext-names
+  (list "version" "consumer_new" "poll" "commit" "producer_new" "send" "flush"
+        "delivered" "failed" "queue_fd" "mock_cluster" "mock_bootstraps" "mock_topic"))
+
+(define (default-path)
+  (let ((p (getenv "AURA_KAFKA_EXT")))
+    (if (and p (not (string=? p ""))) p "native/libaura_kafka_ext.so")))
+
+(define (kafka:load . path)
+  (unless ext
+    (let ((img (ext:load (if (pair? path) (car path) (default-path)) "aura-kafka")))
+      (when (error? img) (error (string-append "aura-kafka: cannot load native part: " (error-message-of img))))
+      (set! ext (map (lambda (n) (cons n (ext:func img n))) ext-names))))
+  #t)
+
+(define (error-message-of e) (try (begin (display e) "") (catch (x) (if (string? x) x "load failed"))))
+
+(define (fn name)
+  (unless ext (kafka:load))
+  (cdr (assoc name ext)))
+
+(define (check v)
+  (if (error? v) (error (error-message-of v)) v))
+
+(define (conf->text conf)
+  (apply string-append
+         (map (lambda (kv) (string-append (car kv) "=" (cdr kv) "\n")) conf)))
+
+(define (join-topics ts)
+  (if (null? ts) ""
+      (let loop ((acc (car ts)) (rest (cdr ts)))
+        (if (null? rest) acc (loop (string-append acc "," (car rest)) (cdr rest))))))
+
+(define (kafka:version) (check ((fn "version"))))
+(define (kafka:consumer conf topics) (check ((fn "consumer_new") (conf->text conf) (join-topics topics))))
+(define (kafka:producer conf) (check ((fn "producer_new") (conf->text conf))))
+(define (kafka:commit c) (check ((fn "commit") c)) #t)
+(define (kafka:flush p ms) (check ((fn "flush") p ms)))
+(define (kafka:delivered p) (check ((fn "delivered") p)))
+(define (kafka:failed p) (check ((fn "failed") p)))
+(define (kafka:queue-fd c) (check ((fn "queue_fd") c)))
+(define (kafka:close h) (c-close! h))
+(define (kafka:mock-cluster n) (check ((fn "mock_cluster") n)))
+(define (kafka:mock-bootstraps m) (check ((fn "mock_bootstraps") m)))
+(define (kafka:mock-topic m topic parts) (check ((fn "mock_topic") m topic parts)))
+
+; a key/value is a string (sent as is), bytes (hex on the way in, see
+; native/ext.c and aura#5842) or #f (null)
+(define (part x null-bit hex-bit)
+  (cond ((not x) (cons "" null-bit))
+        ((string? x) (cons x 0))
+        ((bytes? x) (cons (bytes->hex x) hex-bit))
+        (else (error "aura-kafka: key and value must be a string, bytes or #f"))))
+
+(define (kafka:send p topic key value)
+  (let ((k (part key 1 2)) (v (part value 4 8)))
+    (check ((fn "send") p topic (car k) (car v) (+ (cdr k) (cdr v))))))
+
+; the native part returns the packed batch as a byte string (aura#5842)
+(define (kafka:poll-raw c max timeout-ms)
+  (let ((raw (check ((fn "poll") c max timeout-ms))))
+    (if (string? raw) (string->bytes raw) raw)))
+(define (kafka:poll c max timeout-ms) (kafka:unpack (kafka:poll-raw c max timeout-ms)))
+(define (kafka:batch-count b) (u32 b 0))
+
+; ── batch layout (big-endian, see native/ext.c) ─────────────────────
+
+(define (u32 b i)
+  (+ (* 16777216 (bytes-ref b i)) (* 65536 (bytes-ref b (+ i 1)))
+     (* 256 (bytes-ref b (+ i 2))) (bytes-ref b (+ i 3))))
+(define (s32 b i) (let ((v (u32 b i))) (if (>= v 2147483648) (- v 4294967296) v)))
+(define (s64 b i)
+  (let ((hi (s32 b i)) (lo (u32 b (+ i 4))))
+    (if (and (>= hi -536870912) (< hi 536870912))
+        (+ (* hi 4294967296) lo)
+        (+ (* (exact->inexact hi) 4294967296.0) lo))))
+
+; → (blob-or-#f . next-offset)
+(define (blob b i)
+  (let ((n (s32 b i)))
+    (if (< n 0) (cons #f (+ i 4)) (cons (bytes-slice b (+ i 4) (+ i 4 n)) (+ i 4 n)))))
+
+(define (kafka:unpack b)
+  (let ((count (u32 b 0)))
+    (let loop ((k 0) (i 4) (acc (list)))
+      (if (= k count)
+          (reverse acc)
+          (let* ((err (s32 b i))
+                 (partition (s32 b (+ i 4)))
+                 (offset (s64 b (+ i 8)))
+                 (ts (s64 b (+ i 16)))
+                 (topic (blob b (+ i 24)))
+                 (key (blob b (cdr topic)))
+                 (value (blob b (cdr key)))
+                 (topic-text (bytes->string (car topic))))
+            (loop (+ k 1) (cdr value)
+                  (cons (if (= err 0)
+                            (list (cons 'topic topic-text) (cons 'partition partition)
+                                  (cons 'offset offset) (cons 'timestamp ts)
+                                  (cons 'key (car key)) (cons 'value (car value)))
+                            (list (cons 'error err) (cons 'message (bytes->string (car value)))
+                                  (cons 'topic topic-text) (cons 'partition partition)))
+                        acc)))))))
