@@ -416,6 +416,12 @@ static aura_v k_released(const aura_v* args, size_t nargs) {
     return g_host->make_int((int64_t)atomic_load(&g_released));
 }
 
+static aura_v k_zero_copy(const aura_v* args, size_t nargs) {
+    (void)args;
+    (void)nargs;
+    return g_host->make_int(has_zero_copy());
+}
+
 static aura_v k_poll(const aura_v* args, size_t nargs) {
     rd_kafka_message_t** msgs = 0;
     ssize_t n = 0, i;
@@ -713,6 +719,7 @@ int aura_ext_init(const aura_host_api* host, void (*reg)(const aura_prim_desc*))
     publish(reg, "poll_msgs", "(Handle:kafka Int Int) -> List", AURA_EXT_EFFECT_NETWORK, AURA_EXT_FIBER_AWARE,
             k_poll_msgs);
     publish(reg, "released", "() -> Int", 0, 0, k_released);
+    publish(reg, "zero_copy", "() -> Int", 0, AURA_EXT_PURE, k_zero_copy);
     publish(reg, "poll", "(Handle:kafka Int Int) -> String", AURA_EXT_EFFECT_NETWORK, AURA_EXT_FIBER_AWARE,
             k_poll);
     publish(reg, "commit", "(Handle:kafka) -> Int", AURA_EXT_EFFECT_NETWORK, AURA_EXT_BLOCKING, k_commit);

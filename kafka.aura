@@ -22,7 +22,7 @@
 ;                                 long as you need them; (bytes-append v) makes
 ;                                 a copy that does not hold the message.
 ;   (kafka:released)              messages destroyed by that release so far
-;   (kafka:zero-copy?)            #t once a poll has used the zero-copy path
+;   (kafka:zero-copy?)            #t when polls use the zero-copy path
 ;                                 (#f on hosts without make_external_bytes:
 ;                                 values are then copies)
 ;   (kafka:commit c)              synchronous commit (BLOCKING: runs on the
@@ -55,7 +55,7 @@
 (define ext-names
   (list "version" "consumer_new" "poll" "commit" "producer_new" "send" "flush"
         "delivered" "failed" "queue_fd" "mock_cluster" "mock_bootstraps" "mock_topic"
-        "poll_msgs" "released"))
+        "poll_msgs" "released" "zero_copy"))
 
 (define (default-path)
   (let ((p (getenv "AURA_KAFKA_EXT")))
@@ -125,23 +125,20 @@
       (list (cons 'error (vector-ref v 0)) (cons 'message (vector-ref v 6))
             (cons 'topic (vector-ref v 4)) (cons 'partition (vector-ref v 1)))))
 
-; 'unknown until the first poll; #f when the host has no make_list /
-; make_external_bytes (or the native part has no poll_msgs)
+; 'unknown until first asked; #t when the host has make_list /
+; make_external_bytes (aura >= 0.3.9), else polls use the packed batch
 (define zero-copy 'unknown)
+(define (zero-copy-now?)
+  (when (eq? zero-copy 'unknown)
+    (set! zero-copy (= 1 (check ((fn "zero_copy"))))))
+  zero-copy)
 
 (define (kafka:poll c max timeout-ms)
-  (if (not zero-copy)
-      (kafka:unpack (kafka:poll-raw c max timeout-ms))
-      (let ((f (fn "poll_msgs")))
-        (if (error? f)
-            (begin (set! zero-copy #f) (kafka:poll c max timeout-ms))
-            (let ((r (f c max timeout-ms)))
-              (if (and (error? r) (eq? zero-copy 'unknown)
-                       (string-contains? (error-message-of r) "host has no make_list"))
-                  (begin (set! zero-copy #f) (kafka:poll c max timeout-ms))
-                  (begin (set! zero-copy #t) (map msg->alist (check r)))))))))
+  (if (zero-copy-now?)
+      (map msg->alist (check ((fn "poll_msgs") c max timeout-ms)))
+      (kafka:unpack (kafka:poll-raw c max timeout-ms))))
 
-(define (kafka:zero-copy?) (eq? zero-copy #t))
+(define (kafka:zero-copy?) (zero-copy-now?))
 (define (kafka:released)
   (let ((f (fn "released"))) (if (error? f) 0 (check (f)))))
 (define (kafka:batch-count b) (u32 b 0))
