@@ -1,0 +1,46 @@
+; tests/bench.aura — 100k × 1 KiB through the mock cluster (or KAFKA_BOOTSTRAP).
+;   produce: kafka:send for every message, then flush
+;   consume: kafka:poll batches of up to 1000 until all are read
+;   boundary: the poll call alone (native fetch + copy + one Aura string),
+;             without kafka:unpack, measured on a second pass
+(require "std/bytes" all:)
+(require "aura-kafka/kafka" all:)
+(kafka:load)
+(define n (let ((v (getenv "BENCH_N"))) (if (and v (not (string=? v ""))) (string->number v) 100000)))
+(define real (let ((v (getenv "KAFKA_BOOTSTRAP"))) (and v (not (string=? v "")) v)))
+(define mock (if real #f (kafka:mock-cluster 1)))
+(define boot (if real real (kafka:mock-bootstraps mock)))
+(define topic (string-append "aura-kafka-bench-" (number->string (monotonic-ms))))
+; the mock keeps at most 5 MiB per partition and drops older messages, so
+; spread 100 MiB over enough partitions that none is trimmed
+(if mock (kafka:mock-topic mock topic 64))
+(define payload (bytes->string (make-bytes 1024 120)))   ; 1 KiB of "x"
+(define p (kafka:producer (list (cons "bootstrap.servers" boot) (cons "linger.ms" "5")
+                                (cons "queue.buffering.max.messages" "200000"))))
+(define (rate count ms) (if (= ms 0) count (quotient (* count 1000) ms)))
+(define (us-per count ms) (/ (exact->inexact (* ms 1000)) count))
+
+(define t0 (monotonic-ms))
+(let loop ((i 0)) (when (< i n) (kafka:send p topic #f payload) (loop (+ i 1))))
+(define left (kafka:flush p 120000))
+(define t1 (monotonic-ms))
+(display "produce ") (write (list 'msgs n 'ms (- t1 t0) 'msg/s (rate n (- t1 t0)) 'left left 'failed (kafka:failed p))) (newline)
+
+(define (consumer group)
+  (kafka:consumer (list (cons "bootstrap.servers" boot) (cons "group.id" group)
+                        (cons "auto.offset.reset" "earliest") (cons "fetch.max.bytes" "52428800")
+                        (cons "max.partition.fetch.bytes" "10485760"))
+                  (list topic)))
+; wait for the assignment and the first message so join time is not counted
+(define (first-batch c) (let ((ms (kafka:poll c 1000 1000))) (if (pair? ms) ms (first-batch c))))
+(define (consume c unpack?)
+  (let* ((first (first-batch c)) (t0 (monotonic-ms)))
+    (let loop ((got (length first)))
+      (if (>= got n)
+          (cons got (- (monotonic-ms) t0))
+          (let ((k (if unpack? (length (kafka:poll c 1000 1000)) (kafka:batch-count (kafka:poll-raw c 1000 1000)))))
+            (loop (+ got k)))))))
+(define full (consume (consumer "bench-full") #t))
+(display "consume+unpack ") (write (list 'msgs (car full) 'ms (cdr full) 'msg/s (rate (car full) (cdr full)) 'us/msg (us-per (car full) (cdr full)))) (newline)
+(define raw (consume (consumer "bench-raw") #f))
+(display "poll boundary ") (write (list 'msgs (car raw) 'ms (cdr raw) 'msg/s (rate (car raw) (cdr raw)) 'us/msg (us-per (car raw) (cdr raw)))) (newline)

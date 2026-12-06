@@ -1,0 +1,74 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  # aura_ext.h / aura_value_abi.h for the native build (ABI 1)
+  AURA_HEADERS: https://raw.githubusercontent.com/cybrid-systems/aura/main
+
+jobs:
+  mock:
+    name: mock cluster + bench
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: librdkafka
+        run: sudo apt-get update && sudo apt-get install -y librdkafka-dev
+      - name: install aura (nightly)
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/cybrid-systems/aura/main/install.sh | sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: native build
+        run: |
+          mkdir -p "$RUNNER_TEMP/aura/include" "$RUNNER_TEMP/aura/lib"
+          curl -fsSL "$AURA_HEADERS/include/aura_ext.h" -o "$RUNNER_TEMP/aura/include/aura_ext.h"
+          curl -fsSL "$AURA_HEADERS/lib/aura_value_abi.h" -o "$RUNNER_TEMP/aura/lib/aura_value_abi.h"
+          AURA_INCLUDE="$RUNNER_TEMP/aura/include" native/build.sh
+      - name: tests (mock cluster) and 100k × 1 KiB bench
+        env:
+          AURA_KAFKA_BENCH: "1"
+        run: |
+          aura --version || true
+          ./run-tests.sh
+
+  kafka:
+    name: kafka ${{ matrix.kafka }}
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        kafka: ["3.7.2", "3.9.1"]
+    services:
+      kafka:
+        image: apache/kafka:${{ matrix.kafka }}
+        ports:
+          - 9092:9092
+        options: >-
+          --health-cmd "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092"
+          --health-interval 5s
+          --health-timeout 20s
+          --health-retries 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: librdkafka
+        run: sudo apt-get update && sudo apt-get install -y librdkafka-dev
+      - name: install aura (nightly)
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/cybrid-systems/aura/main/install.sh | sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: native build
+        run: |
+          mkdir -p "$RUNNER_TEMP/aura/include" "$RUNNER_TEMP/aura/lib"
+          curl -fsSL "$AURA_HEADERS/include/aura_ext.h" -o "$RUNNER_TEMP/aura/include/aura_ext.h"
+          curl -fsSL "$AURA_HEADERS/lib/aura_value_abi.h" -o "$RUNNER_TEMP/aura/lib/aura_value_abi.h"
+          AURA_INCLUDE="$RUNNER_TEMP/aura/include" native/build.sh
+      - name: tests against the broker
+        env:
+          KAFKA_BOOTSTRAP: 127.0.0.1:9092
+        run: ./run-tests.sh
