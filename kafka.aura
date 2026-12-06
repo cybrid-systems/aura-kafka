@@ -22,6 +22,9 @@
 ;                                 long as you need them; (bytes-append v) makes
 ;                                 a copy that does not hold the message.
 ;   (kafka:released)              messages destroyed by that release so far
+;   (kafka:zero-copy?)            #t once a poll has used the zero-copy path
+;                                 (#f on hosts without make_external_bytes:
+;                                 values are then copies)
 ;   (kafka:commit c)              synchronous commit (BLOCKING: runs on the
 ;                                 offload pool from a scheduler fiber)
 ;   (kafka:producer conf)
@@ -45,7 +48,7 @@
 (export kafka:load kafka:consumer kafka:poll kafka:commit kafka:producer kafka:send
         kafka:flush kafka:delivered kafka:failed kafka:close kafka:version kafka:unpack
         kafka:mock-cluster kafka:mock-bootstraps kafka:mock-topic kafka:queue-fd
-        kafka:poll-raw kafka:batch-count kafka:released)
+        kafka:poll-raw kafka:batch-count kafka:released kafka:zero-copy?)
 
 (define ext #f)    ; alist name → procedure once loaded
 
@@ -138,6 +141,7 @@
                   (begin (set! zero-copy #f) (kafka:poll c max timeout-ms))
                   (begin (set! zero-copy #t) (map msg->alist (check r)))))))))
 
+(define (kafka:zero-copy?) (eq? zero-copy #t))
 (define (kafka:released)
   (let ((f (fn "released"))) (if (error? f) 0 (check (f)))))
 (define (kafka:batch-count b) (u32 b 0))

@@ -702,7 +702,10 @@ static void publish(void (*reg)(const aura_prim_desc*), const char* name, const 
 }
 
 int aura_ext_init(const aura_host_api* host, void (*reg)(const aura_prim_desc*)) {
-    if (!host || !reg || host->size < sizeof(aura_host_api))
+    /* Hosts before make_external_bytes / make_vector / make_list (aura < 0.3.9)
+     * have a shorter table: require only what the packed path uses (up to
+     * offload); poll_msgs checks the newer fields itself (has_zero_copy). */
+    if (!host || !reg || host->size < offsetof(aura_host_api, offload) + sizeof(void*))
         return 1;
     g_host = host;
     publish(reg, "version", "() -> String", 0, AURA_EXT_PURE, k_version);
