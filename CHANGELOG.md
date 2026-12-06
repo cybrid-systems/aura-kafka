@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.0（未发布）
+## 0.1.0（2026-12-06）
 
 - librdkafka 绑定（aura_ext ABI 1）：消费者 / 消费组 / 批量 poll / 同步 commit，生产者 / flush / 投递报告。
 - poll 在队列唤醒 fd 上 `wait_fd`，commit / flush 为 BLOCKING。
