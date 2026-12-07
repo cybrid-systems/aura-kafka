@@ -11,3 +11,4 @@
 /dist/
 aura.lock.local
 aura-headers/
+__pycache__/
