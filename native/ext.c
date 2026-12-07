@@ -54,6 +54,7 @@
 const uint32_t aura_ext_abi = AURA_EXT_ABI;
 const uint32_t aura_ext_value_abi = AURA_VALUE_ABI;
 static const aura_host_api* g_host;
+static int copy_string_arg(aura_v v, char** out, size_t* len);
 
 typedef struct kclient {
     rd_kafka_t* rk;
@@ -563,9 +564,11 @@ static aura_v k_send(const aura_v* args, size_t nargs) {
     rd_kafka_resp_err_t rc;
     int tries;
     if (nargs != 5 || !(k = client_arg(args[0])) || k->consumer ||
-        g_host->string_data(args[1], &topic_p, &topic_len) != 0 || topic_len == 0 ||
-        topic_len >= sizeof topic || g_host->as_int(args[4], &flags) != 0)
+        g_host->as_int(args[4], &flags) != 0)
         return errorf("send: expected producer, topic, key, value, flags", 0);
+    if (g_host->string_data(args[1], &topic_p, &topic_len) != 0 || topic_len == 0 ||
+        topic_len >= sizeof topic)
+        return errorf("send: bad topic", 0);
     memcpy(topic, topic_p, topic_len);
     topic[topic_len] = 0;
     if ((!(flags & SEND_KEY_NULL) && copy_part(args[2], (flags & SEND_KEY_HEX) != 0, &kp, &kl) != 0) ||
@@ -680,16 +683,20 @@ static aura_v k_mock_bootstraps(const aura_v* args, size_t nargs) {
 
 static aura_v k_mock_topic(const aura_v* args, size_t nargs) {
     kmock* m;
-    const char* t;
-    size_t tl;
+    char* t = 0;
+    size_t tl = 0;
     int64_t parts = 0;
     char topic[256];
     rd_kafka_resp_err_t rc;
-    if (nargs != 3 || !(m = mock_arg(args[0])) || g_host->string_data(args[1], &t, &tl) != 0 ||
-        tl >= sizeof topic || g_host->as_int(args[2], &parts) != 0 || parts < 1)
+    if (nargs != 3 || !(m = mock_arg(args[0])) || g_host->as_int(args[2], &parts) != 0 || parts < 1)
         return errorf("mock_topic: expected mock cluster, topic, partitions", 0);
+    if (copy_string_arg(args[1], &t, &tl) != 0 || tl == 0 || tl >= sizeof topic) {
+        free(t);
+        return errorf("mock_topic: bad topic", 0);
+    }
     memcpy(topic, t, tl);
     topic[tl] = 0;
+    free(t);
     rc = rd_kafka_mock_topic_create(m->mc, topic, (int)parts, 1);
     if (rc != RD_KAFKA_RESP_ERR_NO_ERROR)
         return errorf("mock_topic", rd_kafka_err2str(rc));
@@ -861,10 +868,27 @@ static aura_v topic_result_rows(const rd_kafka_topic_result_t** results, size_t 
     return out;
 }
 
+static int copy_string_arg(aura_v v, char** out, size_t* len) {
+    const char* p;
+    size_t n;
+    char* c;
+    if (g_host->string_data(v, &p, &n) != 0)
+        return -1;
+    c = malloc(n + 1);
+    if (!c)
+        return -1;
+    memcpy(c, p, n);
+    c[n] = 0;
+    *out = c;
+    *len = n;
+    return 0;
+}
+
 static aura_v k_admin_create_topic(const aura_v* args, size_t nargs) {
     kadmin* a;
-    const char *topic_p, *conf_p;
-    size_t topic_len, conf_len;
+    char* topic_copy = 0;
+    char* conf_copy = 0;
+    size_t topic_len = 0, conf_len = 0;
     char topic[256];
     char err[512];
     int64_t parts = 0, repl = 0, timeout = 30000;
@@ -872,22 +896,31 @@ static aura_v k_admin_create_topic(const aura_v* args, size_t nargs) {
     rd_kafka_AdminOptions_t* opts;
     rd_kafka_event_t* ev;
     aura_v fail = 0;
-    if (nargs != 6 || !(a = admin_arg(args[0])) ||
-        g_host->string_data(args[1], &topic_p, &topic_len) != 0 || topic_len == 0 ||
-        topic_len >= sizeof topic || g_host->as_int(args[2], &parts) != 0 ||
-        g_host->as_int(args[3], &repl) != 0 || g_host->string_data(args[4], &conf_p, &conf_len) != 0 ||
-        g_host->as_int(args[5], &timeout) != 0 || parts < 1 || repl < 1)
+    if (nargs != 6 || !(a = admin_arg(args[0])) || g_host->as_int(args[2], &parts) != 0 ||
+        g_host->as_int(args[3], &repl) != 0 || g_host->as_int(args[5], &timeout) != 0 || parts < 1 ||
+        repl < 1)
         return errorf("admin_create_topic: expected admin, topic, partitions, replication, conf, timeout",
                       0);
-    memcpy(topic, topic_p, topic_len);
+    if (copy_string_arg(args[1], &topic_copy, &topic_len) != 0 || topic_len == 0 ||
+        topic_len >= sizeof topic || copy_string_arg(args[4], &conf_copy, &conf_len) != 0) {
+        free(topic_copy);
+        free(conf_copy);
+        return errorf("admin_create_topic: bad topic or conf", 0);
+    }
+    memcpy(topic, topic_copy, topic_len);
     topic[topic_len] = 0;
+    free(topic_copy);
     nt = rd_kafka_NewTopic_new(topic, (int)parts, (int)repl, err, sizeof err);
-    if (!nt)
+    if (!nt) {
+        free(conf_copy);
         return errorf("admin_create_topic", err);
-    if (each_kv(conf_p, conf_len, newtopic_kv, nt) != 0) {
+    }
+    if (each_kv(conf_copy, conf_len, newtopic_kv, nt) != 0) {
+        free(conf_copy);
         rd_kafka_NewTopic_destroy(nt);
         return errorf("admin_create_topic: bad topic config", 0);
     }
+    free(conf_copy);
     opts = admin_opts(a, RD_KAFKA_ADMIN_OP_CREATETOPICS, timeout, err, sizeof err);
     if (!opts) {
         rd_kafka_NewTopic_destroy(nt);
@@ -915,8 +948,8 @@ static aura_v k_admin_create_topic(const aura_v* args, size_t nargs) {
 
 static aura_v k_admin_delete_topic(const aura_v* args, size_t nargs) {
     kadmin* a;
-    const char* topic_p;
-    size_t topic_len;
+    char* topic_copy = 0;
+    size_t topic_len = 0;
     char topic[256];
     char err[512];
     int64_t timeout = 30000;
@@ -924,12 +957,16 @@ static aura_v k_admin_delete_topic(const aura_v* args, size_t nargs) {
     rd_kafka_AdminOptions_t* opts;
     rd_kafka_event_t* ev;
     aura_v fail = 0;
-    if (nargs != 3 || !(a = admin_arg(args[0])) ||
-        g_host->string_data(args[1], &topic_p, &topic_len) != 0 || topic_len == 0 ||
-        topic_len >= sizeof topic || g_host->as_int(args[2], &timeout) != 0)
+    if (nargs != 3 || !(a = admin_arg(args[0])) || g_host->as_int(args[2], &timeout) != 0)
         return errorf("admin_delete_topic: expected admin, topic, timeout", 0);
-    memcpy(topic, topic_p, topic_len);
+    if (copy_string_arg(args[1], &topic_copy, &topic_len) != 0 || topic_len == 0 ||
+        topic_len >= sizeof topic) {
+        free(topic_copy);
+        return errorf("admin_delete_topic: bad topic", 0);
+    }
+    memcpy(topic, topic_copy, topic_len);
     topic[topic_len] = 0;
+    free(topic_copy);
     dt = rd_kafka_DeleteTopic_new(topic);
     if (!dt)
         return errorf("admin_delete_topic: out of memory", 0);
@@ -1055,8 +1092,10 @@ static aura_v config_resource_rows(const rd_kafka_ConfigResource_t** results, si
 
 static aura_v k_admin_alter_config(const aura_v* args, size_t nargs) {
     kadmin* a;
-    const char *type_p, *name_p, *conf_p;
-    size_t type_len, name_len, conf_len;
+    char* type_copy = 0;
+    char* name_copy = 0;
+    char* conf_copy = 0;
+    size_t type_len = 0, name_len = 0, conf_len = 0;
     char name[256];
     char err[512];
     rd_kafka_ResourceType_t rtype;
@@ -1065,22 +1104,30 @@ static aura_v k_admin_alter_config(const aura_v* args, size_t nargs) {
     rd_kafka_AdminOptions_t* opts;
     rd_kafka_event_t* ev;
     aura_v fail = 0;
-    if (nargs != 5 || !(a = admin_arg(args[0])) ||
-        g_host->string_data(args[1], &type_p, &type_len) != 0 ||
-        g_host->string_data(args[2], &name_p, &name_len) != 0 || name_len == 0 ||
-        name_len >= sizeof name || g_host->string_data(args[3], &conf_p, &conf_len) != 0 ||
-        g_host->as_int(args[4], &timeout) != 0 ||
-        resource_type_from(type_p, type_len, &rtype) != 0)
+    if (nargs != 5 || !(a = admin_arg(args[0])) || g_host->as_int(args[4], &timeout) != 0)
         return errorf("admin_alter_config: expected admin, resource-type, name, conf, timeout", 0);
-    memcpy(name, name_p, name_len);
+    if (copy_string_arg(args[1], &type_copy, &type_len) != 0 ||
+        copy_string_arg(args[2], &name_copy, &name_len) != 0 || name_len == 0 ||
+        name_len >= sizeof name || copy_string_arg(args[3], &conf_copy, &conf_len) != 0 ||
+        resource_type_from(type_copy, type_len, &rtype) != 0) {
+        free(type_copy);
+        free(name_copy);
+        free(conf_copy);
+        return errorf("admin_alter_config: bad resource or conf", 0);
+    }
+    memcpy(name, name_copy, name_len);
     name[name_len] = 0;
+    free(type_copy);
+    free(name_copy);
     res = rd_kafka_ConfigResource_new(rtype, name);
     if (!res)
         return errorf("admin_alter_config: out of memory", 0);
-    if (each_kv(conf_p, conf_len, configresource_kv, res) != 0) {
+    if (each_kv(conf_copy, conf_len, configresource_kv, res) != 0) {
+        free(conf_copy);
         rd_kafka_ConfigResource_destroy(res);
         return errorf("admin_alter_config: bad config", 0);
     }
+    free(conf_copy);
     opts = admin_opts(a, RD_KAFKA_ADMIN_OP_ALTERCONFIGS, timeout, err, sizeof err);
     if (!opts) {
         rd_kafka_ConfigResource_destroy(res);
@@ -1108,8 +1155,9 @@ static aura_v k_admin_alter_config(const aura_v* args, size_t nargs) {
 
 static aura_v k_admin_describe_config(const aura_v* args, size_t nargs) {
     kadmin* a;
-    const char *type_p, *name_p;
-    size_t type_len, name_len;
+    char* type_copy = 0;
+    char* name_copy = 0;
+    size_t type_len = 0, name_len = 0;
     char name[256];
     char err[512];
     rd_kafka_ResourceType_t rtype;
@@ -1118,14 +1166,19 @@ static aura_v k_admin_describe_config(const aura_v* args, size_t nargs) {
     rd_kafka_AdminOptions_t* opts;
     rd_kafka_event_t* ev;
     aura_v fail = 0;
-    if (nargs != 4 || !(a = admin_arg(args[0])) ||
-        g_host->string_data(args[1], &type_p, &type_len) != 0 ||
-        g_host->string_data(args[2], &name_p, &name_len) != 0 || name_len == 0 ||
-        name_len >= sizeof name || g_host->as_int(args[3], &timeout) != 0 ||
-        resource_type_from(type_p, type_len, &rtype) != 0)
+    if (nargs != 4 || !(a = admin_arg(args[0])) || g_host->as_int(args[3], &timeout) != 0)
         return errorf("admin_describe_config: expected admin, resource-type, name, timeout", 0);
-    memcpy(name, name_p, name_len);
+    if (copy_string_arg(args[1], &type_copy, &type_len) != 0 ||
+        copy_string_arg(args[2], &name_copy, &name_len) != 0 || name_len == 0 ||
+        name_len >= sizeof name || resource_type_from(type_copy, type_len, &rtype) != 0) {
+        free(type_copy);
+        free(name_copy);
+        return errorf("admin_describe_config: bad resource", 0);
+    }
+    memcpy(name, name_copy, name_len);
     name[name_len] = 0;
+    free(type_copy);
+    free(name_copy);
     res = rd_kafka_ConfigResource_new(rtype, name);
     if (!res)
         return errorf("admin_describe_config: out of memory", 0);
@@ -1224,20 +1277,24 @@ static aura_v k_admin_list_groups(const aura_v* args, size_t nargs) {
 
 static aura_v k_admin_describe_group(const aura_v* args, size_t nargs) {
     kadmin* a;
-    const char* group_p;
-    size_t group_len;
+    char* group_copy = 0;
+    size_t group_len = 0;
     char group[256];
     char err[512];
     int64_t timeout = 30000;
     rd_kafka_AdminOptions_t* opts;
     rd_kafka_event_t* ev;
     aura_v fail = 0;
-    if (nargs != 3 || !(a = admin_arg(args[0])) ||
-        g_host->string_data(args[1], &group_p, &group_len) != 0 || group_len == 0 ||
-        group_len >= sizeof group || g_host->as_int(args[2], &timeout) != 0)
+    if (nargs != 3 || !(a = admin_arg(args[0])) || g_host->as_int(args[2], &timeout) != 0)
         return errorf("admin_describe_group: expected admin, group, timeout", 0);
-    memcpy(group, group_p, group_len);
+    if (copy_string_arg(args[1], &group_copy, &group_len) != 0 || group_len == 0 ||
+        group_len >= sizeof group) {
+        free(group_copy);
+        return errorf("admin_describe_group: bad group", 0);
+    }
+    memcpy(group, group_copy, group_len);
     group[group_len] = 0;
+    free(group_copy);
     opts = admin_opts(a, RD_KAFKA_ADMIN_OP_DESCRIBECONSUMERGROUPS, timeout, err, sizeof err);
     if (!opts)
         return errorf("admin_describe_group", err);
