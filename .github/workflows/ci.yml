@@ -116,7 +116,7 @@ jobs:
             -e KAFKA_CONTROLLER_LISTENER_NAMES=CONTROLLER \
             -e KAFKA_SASL_ENABLED_MECHANISMS=PLAIN \
             -e KAFKA_SASL_MECHANISM_INTER_BROKER_PROTOCOL=PLAIN \
-            -e 'KAFKA_LISTENER_NAME_SASL__PLAINTEXT__PLAIN__SASL__JAAS__CONFIG=org.apache.kafka.common.security.plain.PlainLoginModule required user_admin="admin-secret";' \
+            -e 'KAFKA_LISTENER_NAME_SASL__PLAINTEXT_PLAIN_SASL_JAAS_CONFIG=org.apache.kafka.common.security.plain.PlainLoginModule required user_admin="admin-secret";' \
             -e 'KAFKA_SASL_JAAS_CONFIG=org.apache.kafka.common.security.plain.PlainLoginModule required username="admin" password="admin-secret";' \
             -e KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR=1 \
             -e KAFKA_TRANSACTION_STATE_LOG_MIN_ISR=1 \
