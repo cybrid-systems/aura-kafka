@@ -1,0 +1,90 @@
+; aura-kafka/schema-registry — Confluent Schema Registry REST client (#12).
+;
+;   (require "aura-kafka/schema-registry" all:)
+;   (define c (schema-registry:client "http://127.0.0.1:8081"))
+;   (schema-registry:register! c "orders-value" schema)   ; → schema id
+;   (schema-registry:get-schema c id)                     ; → hash
+;   (schema-registry:subjects c) (schema-registry:versions c subject)
+;
+; `client` takes an optional alist: '((auth . "bearer-token")). The token is
+; sent as `Authorization: Bearer` on POST requests. GET requests have no
+; header in Aura's http-get primitive yet; a registry that needs auth for
+; reads can be named with credentials in the URL. The registry stores the
+; schemas; this module only speaks the REST protocol.
+
+(require "std/net" all:)
+(require "std/json" all:)
+(require "std/string" all:)
+
+(export schema-registry:client
+        schema-registry:register! schema-registry:get-schema
+        schema-registry:subjects schema-registry:versions schema-registry:version
+        schema-registry:compatibility schema-registry:check-compatibility)
+
+(define (strip-trailing-slash s)
+  (let ((n (string-length s)))
+    (if (and (> n 0) (= (string-ref s (- n 1)) 47))
+        (substring s 0 (- n 1))
+        s)))
+
+(define (schema-registry:client url . opts)
+  (let ((auth (if (pair? opts)
+                  (let ((a (assq 'auth (car opts))))
+                    (if a (cdr a) ""))
+                  "")))
+    (list (cons 'url (strip-trailing-slash url)) (cons 'auth auth))))
+
+(define (client-url c path)
+  (string-append (cdr (assq 'url c)) path))
+
+(define (request-error what v)
+  (when (error? v)
+    (display "schema-registry: ") (display what) (display ": ") (display v) (newline)
+    (error (string-append "schema-registry: " what " failed")))
+  v)
+
+(define (parse-json what text)
+  (if (error? text)
+      (request-error what text)
+      (try (json-parse text)
+           (catch (e) (error (string-append "schema-registry: " what " returned invalid JSON"))))))
+
+(define (get-json c path)
+  (parse-json path (http-get (client-url c path))))
+
+(define (post-json c path body)
+  (let ((auth (cdr (assq 'auth c))))
+    (parse-json path
+                (if (string=? auth "")
+                    (http-post (client-url c path) body)
+                    (http-post (client-url c path) body auth)))))
+
+; (register! c subject schema [schema-type [references]]) → id
+(define (schema-registry:register! c subject schema . opts)
+  (let* ((stype (if (pair? opts) (car opts) "AVRO"))
+         (refs (if (and (pair? opts) (pair? (cdr opts))) (cadr opts) (list)))
+         (body (string-append "{\"schema\":" (json-encode schema)
+                              ",\"schemaType\":" (json-encode stype)
+                              ",\"references\":" (json-encode refs) "}"))
+         (resp (post-json c (string-append "/subjects/" (url-encode subject) "/versions") body)))
+    (hash-ref resp "id")))
+
+(define (schema-registry:get-schema c id)
+  (get-json c (string-append "/schemas/ids/" (number->string id))))
+
+(define (schema-registry:subjects c)
+  (get-json c "/subjects"))
+
+(define (schema-registry:versions c subject)
+  (get-json c (string-append "/subjects/" (url-encode subject) "/versions")))
+
+(define (schema-registry:version c subject version)
+  (get-json c (string-append "/subjects/" (url-encode subject) "/versions/"
+                             (number->string version))))
+
+(define (schema-registry:compatibility c subject)
+  (get-json c (string-append "/config/" (url-encode subject))))
+
+(define (schema-registry:check-compatibility c subject schema)
+  (post-json c (string-append "/compatibility/subjects/" (url-encode subject) "/versions/latest")
+             (string-append "{\"schema\":" (json-encode schema) "}")))

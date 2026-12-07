@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.0（2026-12-07）
+
+- 事务生产者（#12）：`kafka:tx-init` / `tx-begin` / `tx-commit` / `tx-abort` / `tx-send-offsets`；`tx-send-offsets` 把消费者当前位点与 group metadata 放进同一事务，支持 consume-transform-produce。CI 在 Kafka 3.7.2 / 3.9.1 上验证 abort 不可见、commit 恰好一次、位点随事务提交。
+- 管理 API（#12）：`kafka:admin` + create/delete topic、alter/describe config、list/describe consumer groups；返回带 error code / message 的 alist。CI 用真实 broker 建题、改 `cleanup.policy`、查消费组、删题。
+- Schema Registry（#12）：新模块 `aura-kafka/schema-registry`，经 `std/net` 实现 client、register、get-schema、subjects、versions、version、compatibility、check-compatibility；CI 用 `ci/mock_schema_registry.py` 跑协议测试。
+- 版本 0.3.0；新增 `tests/admin_test.aura`、`tests/tx_test.aura`、`tests/schema_registry_test.aura`。
+
 ## 0.2.0（2026-12-07）
 
 - 预编译 / 签名制品（#6）：`native/package.sh` 构建 `linux-x86_64-gnu`、`linux-arm64-gnu` 的 `tar.zst`（`libaura_kafka_ext.so` + `MANIFEST.json`，动态依赖 `librdkafka.so.1`）；release workflow 用 ed25519 签制品原始 SHA-256 并上传 Release；`tests/artifact_test.sh` 验证 `aura add` 下载、sha256、验签、`aura.lock`、加载，以及篡改 sha256 / 签名被拒。

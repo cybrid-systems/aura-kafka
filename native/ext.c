@@ -711,6 +711,694 @@ static aura_v k_mock_push_errors(const aura_v* args, size_t nargs) {
     return g_host->make_int(0);
 }
 
+/* ── admin client (issue #12): create/alter/describe config, groups ───── */
+
+typedef struct kadmin {
+    rd_kafka_t* rk;
+    rd_kafka_queue_t* queue;
+} kadmin;
+
+static void close_admin(void* ptr) {
+    kadmin* a = (kadmin*)ptr;
+    if (!a)
+        return;
+    if (a->queue)
+        rd_kafka_queue_destroy(a->queue);
+    if (a->rk)
+        rd_kafka_destroy(a->rk);
+    free(a);
+}
+
+static kadmin* admin_arg(aura_v v) {
+    void* p = 0;
+    if (g_host->handle_ptr(v, &p) != 0)
+        return 0;
+    return (kadmin*)p;
+}
+
+static aura_v k_admin_new(const aura_v* args, size_t nargs) {
+    const char* conf_text;
+    size_t conf_len;
+    char err[512];
+    rd_kafka_conf_t* conf;
+    kadmin* a;
+    if (nargs != 1 || g_host->string_data(args[0], &conf_text, &conf_len) != 0)
+        return errorf("admin: expected conf text", 0);
+    conf = parse_conf(conf_text, conf_len, err, sizeof err);
+    if (!conf)
+        return errorf("admin conf", err);
+    a = calloc(1, sizeof *a);
+    if (!a) {
+        rd_kafka_conf_destroy(conf);
+        return errorf("admin: out of memory", 0);
+    }
+    a->rk = rd_kafka_new(RD_KAFKA_PRODUCER, conf, err, sizeof err);
+    if (!a->rk) {
+        free(a);
+        return errorf("admin", err);
+    }
+    a->queue = rd_kafka_queue_new(a->rk);
+    if (!a->queue) {
+        close_admin(a);
+        return errorf("admin: queue failed", 0);
+    }
+    return g_host->make_handle(a, close_admin);
+}
+
+static rd_kafka_AdminOptions_t* admin_opts(kadmin* a, rd_kafka_admin_op_t op, int64_t timeout,
+                                           char* err, size_t errlen) {
+    rd_kafka_AdminOptions_t* o = rd_kafka_AdminOptions_new(a->rk, op);
+    if (!o) {
+        snprintf(err, errlen, "cannot create admin options");
+        return 0;
+    }
+    if (rd_kafka_AdminOptions_set_request_timeout(o, (int)timeout, err, errlen) !=
+        RD_KAFKA_RESP_ERR_NO_ERROR) {
+        rd_kafka_AdminOptions_destroy(o);
+        return 0;
+    }
+    return o;
+}
+
+/* poll the admin queue and turn an event-level failure into an aura error */
+static rd_kafka_event_t* admin_wait(kadmin* a, int64_t timeout, const char* who, aura_v* err) {
+    rd_kafka_event_t* ev;
+    if (timeout < 0)
+        timeout = 0;
+    if (timeout > 600000)
+        timeout = 600000;
+    ev = rd_kafka_queue_poll(a->queue, (int)timeout);
+    if (!ev) {
+        *err = errorf(who, "timed out");
+        return 0;
+    }
+    if (rd_kafka_event_error(ev) != RD_KAFKA_RESP_ERR_NO_ERROR) {
+        *err = errorf(who, rd_kafka_event_error_string(ev));
+        rd_kafka_event_destroy(ev);
+        return 0;
+    }
+    return ev;
+}
+
+typedef int (*kv_cb)(void* ctx, const char* key, const char* value);
+static int each_kv(const char* text, size_t len, kv_cb cb, void* ctx) {
+    char* copy = malloc(len + 1);
+    char* save = 0;
+    char* line;
+    if (!copy)
+        return -1;
+    memcpy(copy, text, len);
+    copy[len] = 0;
+    for (line = strtok_r(copy, "\n", &save); line; line = strtok_r(0, "\n", &save)) {
+        char* eq;
+        while (*line == ' ' || *line == '\t')
+            ++line;
+        if (*line == 0 || *line == '#')
+            continue;
+        eq = strchr(line, '=');
+        if (!eq || eq == line) {
+            free(copy);
+            return -1;
+        }
+        *eq = 0;
+        if (cb(ctx, line, eq + 1) != 0) {
+            free(copy);
+            return -1;
+        }
+    }
+    free(copy);
+    return 0;
+}
+
+static int newtopic_kv(void* ctx, const char* key, const char* value) {
+    return rd_kafka_NewTopic_set_config((rd_kafka_NewTopic_t*)ctx, key, value) ==
+                   RD_KAFKA_RESP_ERR_NO_ERROR
+               ? 0
+               : -1;
+}
+
+static int configresource_kv(void* ctx, const char* key, const char* value) {
+    return rd_kafka_ConfigResource_set_config((rd_kafka_ConfigResource_t*)ctx, key, value);
+}
+
+static aura_v topic_result_rows(const rd_kafka_topic_result_t** results, size_t count) {
+    aura_v* rows = malloc(sizeof *rows * (count ? count : 1));
+    aura_v out;
+    size_t i;
+    if (!rows)
+        return errorf("admin: out of memory", 0);
+    for (i = 0; i < count; ++i) {
+        aura_v f[3];
+        const char* name = rd_kafka_topic_result_name(results[i]);
+        const char* msg = rd_kafka_topic_result_error_string(results[i]);
+        f[0] = g_host->make_int((int64_t)rd_kafka_topic_result_error(results[i]));
+        f[1] = g_host->make_string(name ? name : "", name ? strlen(name) : 0);
+        f[2] = g_host->make_string(msg ? msg : "", msg ? strlen(msg) : 0);
+        rows[i] = g_host->make_vector(f, 3);
+    }
+    out = g_host->make_list(rows, count);
+    free(rows);
+    return out;
+}
+
+static aura_v k_admin_create_topic(const aura_v* args, size_t nargs) {
+    kadmin* a;
+    const char *topic_p, *conf_p;
+    size_t topic_len, conf_len;
+    char topic[256];
+    char err[512];
+    int64_t parts = 0, repl = 0, timeout = 30000;
+    rd_kafka_NewTopic_t* nt;
+    rd_kafka_AdminOptions_t* opts;
+    rd_kafka_event_t* ev;
+    aura_v fail = 0;
+    if (nargs != 6 || !(a = admin_arg(args[0])) ||
+        g_host->string_data(args[1], &topic_p, &topic_len) != 0 || topic_len == 0 ||
+        topic_len >= sizeof topic || g_host->as_int(args[2], &parts) != 0 ||
+        g_host->as_int(args[3], &repl) != 0 || g_host->string_data(args[4], &conf_p, &conf_len) != 0 ||
+        g_host->as_int(args[5], &timeout) != 0 || parts < 1 || repl < 1)
+        return errorf("admin_create_topic: expected admin, topic, partitions, replication, conf, timeout",
+                      0);
+    memcpy(topic, topic_p, topic_len);
+    topic[topic_len] = 0;
+    nt = rd_kafka_NewTopic_new(topic, (int)parts, (int)repl, err, sizeof err);
+    if (!nt)
+        return errorf("admin_create_topic", err);
+    if (each_kv(conf_p, conf_len, newtopic_kv, nt) != 0) {
+        rd_kafka_NewTopic_destroy(nt);
+        return errorf("admin_create_topic: bad topic config", 0);
+    }
+    opts = admin_opts(a, RD_KAFKA_ADMIN_OP_CREATETOPICS, timeout, err, sizeof err);
+    if (!opts) {
+        rd_kafka_NewTopic_destroy(nt);
+        return errorf("admin_create_topic", err);
+    }
+    rd_kafka_CreateTopics(a->rk, &nt, 1, opts, a->queue);
+    rd_kafka_NewTopic_destroy(nt);
+    rd_kafka_AdminOptions_destroy(opts);
+    ev = admin_wait(a, timeout, "admin_create_topic", &fail);
+    if (!ev)
+        return fail;
+    if (rd_kafka_event_type(ev) != RD_KAFKA_EVENT_CREATETOPICS_RESULT) {
+        rd_kafka_event_destroy(ev);
+        return errorf("admin_create_topic: unexpected event", 0);
+    } else {
+        const rd_kafka_topic_result_t** results;
+        size_t count = 0;
+        aura_v out;
+        results = rd_kafka_CreateTopics_result_topics(rd_kafka_event_CreateTopics_result(ev), &count);
+        out = topic_result_rows(results, count);
+        rd_kafka_event_destroy(ev);
+        return out;
+    }
+}
+
+static aura_v k_admin_delete_topic(const aura_v* args, size_t nargs) {
+    kadmin* a;
+    const char* topic_p;
+    size_t topic_len;
+    char topic[256];
+    char err[512];
+    int64_t timeout = 30000;
+    rd_kafka_DeleteTopic_t* dt;
+    rd_kafka_AdminOptions_t* opts;
+    rd_kafka_event_t* ev;
+    aura_v fail = 0;
+    if (nargs != 3 || !(a = admin_arg(args[0])) ||
+        g_host->string_data(args[1], &topic_p, &topic_len) != 0 || topic_len == 0 ||
+        topic_len >= sizeof topic || g_host->as_int(args[2], &timeout) != 0)
+        return errorf("admin_delete_topic: expected admin, topic, timeout", 0);
+    memcpy(topic, topic_p, topic_len);
+    topic[topic_len] = 0;
+    dt = rd_kafka_DeleteTopic_new(topic);
+    if (!dt)
+        return errorf("admin_delete_topic: out of memory", 0);
+    opts = admin_opts(a, RD_KAFKA_ADMIN_OP_DELETETOPICS, timeout, err, sizeof err);
+    if (!opts) {
+        rd_kafka_DeleteTopic_destroy(dt);
+        return errorf("admin_delete_topic", err);
+    }
+    rd_kafka_DeleteTopics(a->rk, &dt, 1, opts, a->queue);
+    rd_kafka_DeleteTopic_destroy(dt);
+    rd_kafka_AdminOptions_destroy(opts);
+    ev = admin_wait(a, timeout, "admin_delete_topic", &fail);
+    if (!ev)
+        return fail;
+    if (rd_kafka_event_type(ev) != RD_KAFKA_EVENT_DELETETOPICS_RESULT) {
+        rd_kafka_event_destroy(ev);
+        return errorf("admin_delete_topic: unexpected event", 0);
+    } else {
+        const rd_kafka_topic_result_t** results;
+        size_t count = 0;
+        aura_v out;
+        results = rd_kafka_DeleteTopics_result_topics(rd_kafka_event_DeleteTopics_result(ev), &count);
+        out = topic_result_rows(results, count);
+        rd_kafka_event_destroy(ev);
+        return out;
+    }
+}
+
+static int resource_type_from(const char* s, size_t n, rd_kafka_ResourceType_t* out) {
+    if (n == 5 && memcmp(s, "topic", 5) == 0)
+        *out = RD_KAFKA_RESOURCE_TOPIC;
+    else if (n == 5 && memcmp(s, "group", 5) == 0)
+        *out = RD_KAFKA_RESOURCE_GROUP;
+    else if (n == 6 && memcmp(s, "broker", 6) == 0)
+        *out = RD_KAFKA_RESOURCE_BROKER;
+    else
+        return -1;
+    return 0;
+}
+
+static const char* resource_type_name(rd_kafka_ResourceType_t t) {
+    switch (t) {
+    case RD_KAFKA_RESOURCE_TOPIC:
+        return "topic";
+    case RD_KAFKA_RESOURCE_GROUP:
+        return "group";
+    case RD_KAFKA_RESOURCE_BROKER:
+        return "broker";
+    default:
+        return "unknown";
+    }
+}
+
+static aura_v config_resource_rows(const rd_kafka_ConfigResource_t** results, size_t count,
+                                   int with_configs) {
+    aura_v* rows = malloc(sizeof *rows * (count ? count : 1));
+    size_t i;
+    if (!rows)
+        return errorf("admin: out of memory", 0);
+    for (i = 0; i < count; ++i) {
+        const rd_kafka_ConfigResource_t* res = results[i];
+        const char* name = rd_kafka_ConfigResource_name(res);
+        const char* msg = rd_kafka_ConfigResource_error_string(res);
+        aura_v f[5];
+        f[0] = g_host->make_int((int64_t)rd_kafka_ConfigResource_error(res));
+        {
+            const char* rt = resource_type_name(rd_kafka_ConfigResource_type(res));
+            f[1] = g_host->make_string(rt, strlen(rt));
+        }
+        f[2] = g_host->make_string(name ? name : "", name ? strlen(name) : 0);
+        if (with_configs) {
+            size_t ccnt = 0, j;
+            const rd_kafka_ConfigEntry_t** entries = rd_kafka_ConfigResource_configs(res, &ccnt);
+            aura_v* crow = malloc(sizeof *crow * (ccnt ? ccnt : 1));
+            if (!crow) {
+                free(rows);
+                return errorf("admin: out of memory", 0);
+            }
+            for (j = 0; j < ccnt; ++j) {
+                const rd_kafka_ConfigEntry_t* e = entries[j];
+                const char* en = rd_kafka_ConfigEntry_name(e);
+                const char* ev = rd_kafka_ConfigEntry_value(e);
+                aura_v c[6];
+                c[0] = g_host->make_string(en ? en : "", en ? strlen(en) : 0);
+                c[1] = g_host->make_string(ev ? ev : "", ev ? strlen(ev) : 0);
+                c[2] = g_host->make_int((int64_t)rd_kafka_ConfigEntry_source(e));
+                c[3] = g_host->make_int((int64_t)rd_kafka_ConfigEntry_is_default(e));
+                c[4] = g_host->make_int((int64_t)rd_kafka_ConfigEntry_is_sensitive(e));
+                c[5] = g_host->make_int((int64_t)rd_kafka_ConfigEntry_is_read_only(e));
+                crow[j] = g_host->make_vector(c, 6);
+            }
+            f[3] = g_host->make_list(crow, ccnt);
+            free(crow);
+        } else {
+            f[3] = (aura_v)AURA_V_FALSE;
+        }
+        f[4] = g_host->make_string(msg ? msg : "", msg ? strlen(msg) : 0);
+        rows[i] = g_host->make_vector(f, 5);
+    }
+    {
+        aura_v out = g_host->make_list(rows, count);
+        free(rows);
+        return out;
+    }
+}
+
+static aura_v k_admin_alter_config(const aura_v* args, size_t nargs) {
+    kadmin* a;
+    const char *type_p, *name_p, *conf_p;
+    size_t type_len, name_len, conf_len;
+    char name[256];
+    char err[512];
+    rd_kafka_ResourceType_t rtype;
+    int64_t timeout = 30000;
+    rd_kafka_ConfigResource_t* res;
+    rd_kafka_AdminOptions_t* opts;
+    rd_kafka_event_t* ev;
+    aura_v fail = 0;
+    if (nargs != 5 || !(a = admin_arg(args[0])) ||
+        g_host->string_data(args[1], &type_p, &type_len) != 0 ||
+        g_host->string_data(args[2], &name_p, &name_len) != 0 || name_len == 0 ||
+        name_len >= sizeof name || g_host->string_data(args[3], &conf_p, &conf_len) != 0 ||
+        g_host->as_int(args[4], &timeout) != 0 ||
+        resource_type_from(type_p, type_len, &rtype) != 0)
+        return errorf("admin_alter_config: expected admin, resource-type, name, conf, timeout", 0);
+    memcpy(name, name_p, name_len);
+    name[name_len] = 0;
+    res = rd_kafka_ConfigResource_new(rtype, name);
+    if (!res)
+        return errorf("admin_alter_config: out of memory", 0);
+    if (each_kv(conf_p, conf_len, configresource_kv, res) != 0) {
+        rd_kafka_ConfigResource_destroy(res);
+        return errorf("admin_alter_config: bad config", 0);
+    }
+    opts = admin_opts(a, RD_KAFKA_ADMIN_OP_ALTERCONFIGS, timeout, err, sizeof err);
+    if (!opts) {
+        rd_kafka_ConfigResource_destroy(res);
+        return errorf("admin_alter_config", err);
+    }
+    rd_kafka_AlterConfigs(a->rk, &res, 1, opts, a->queue);
+    rd_kafka_ConfigResource_destroy(res);
+    rd_kafka_AdminOptions_destroy(opts);
+    ev = admin_wait(a, timeout, "admin_alter_config", &fail);
+    if (!ev)
+        return fail;
+    if (rd_kafka_event_type(ev) != RD_KAFKA_EVENT_ALTERCONFIGS_RESULT) {
+        rd_kafka_event_destroy(ev);
+        return errorf("admin_alter_config: unexpected event", 0);
+    } else {
+        const rd_kafka_ConfigResource_t** results;
+        size_t count = 0;
+        aura_v out;
+        results = rd_kafka_AlterConfigs_result_resources(rd_kafka_event_AlterConfigs_result(ev), &count);
+        out = config_resource_rows(results, count, 0);
+        rd_kafka_event_destroy(ev);
+        return out;
+    }
+}
+
+static aura_v k_admin_describe_config(const aura_v* args, size_t nargs) {
+    kadmin* a;
+    const char *type_p, *name_p;
+    size_t type_len, name_len;
+    char name[256];
+    char err[512];
+    rd_kafka_ResourceType_t rtype;
+    int64_t timeout = 30000;
+    rd_kafka_ConfigResource_t* res;
+    rd_kafka_AdminOptions_t* opts;
+    rd_kafka_event_t* ev;
+    aura_v fail = 0;
+    if (nargs != 4 || !(a = admin_arg(args[0])) ||
+        g_host->string_data(args[1], &type_p, &type_len) != 0 ||
+        g_host->string_data(args[2], &name_p, &name_len) != 0 || name_len == 0 ||
+        name_len >= sizeof name || g_host->as_int(args[3], &timeout) != 0 ||
+        resource_type_from(type_p, type_len, &rtype) != 0)
+        return errorf("admin_describe_config: expected admin, resource-type, name, timeout", 0);
+    memcpy(name, name_p, name_len);
+    name[name_len] = 0;
+    res = rd_kafka_ConfigResource_new(rtype, name);
+    if (!res)
+        return errorf("admin_describe_config: out of memory", 0);
+    opts = admin_opts(a, RD_KAFKA_ADMIN_OP_DESCRIBECONFIGS, timeout, err, sizeof err);
+    if (!opts) {
+        rd_kafka_ConfigResource_destroy(res);
+        return errorf("admin_describe_config", err);
+    }
+    rd_kafka_DescribeConfigs(a->rk, &res, 1, opts, a->queue);
+    rd_kafka_ConfigResource_destroy(res);
+    rd_kafka_AdminOptions_destroy(opts);
+    ev = admin_wait(a, timeout, "admin_describe_config", &fail);
+    if (!ev)
+        return fail;
+    if (rd_kafka_event_type(ev) != RD_KAFKA_EVENT_DESCRIBECONFIGS_RESULT) {
+        rd_kafka_event_destroy(ev);
+        return errorf("admin_describe_config: unexpected event", 0);
+    } else {
+        const rd_kafka_ConfigResource_t** results;
+        size_t count = 0;
+        aura_v out;
+        results =
+            rd_kafka_DescribeConfigs_result_resources(rd_kafka_event_DescribeConfigs_result(ev), &count);
+        out = config_resource_rows(results, count, 1);
+        rd_kafka_event_destroy(ev);
+        return out;
+    }
+}
+
+static aura_v k_admin_list_groups(const aura_v* args, size_t nargs) {
+    kadmin* a;
+    char err[512];
+    int64_t timeout = 30000;
+    rd_kafka_AdminOptions_t* opts;
+    rd_kafka_event_t* ev;
+    aura_v fail = 0;
+    if (nargs != 2 || !(a = admin_arg(args[0])) || g_host->as_int(args[1], &timeout) != 0)
+        return errorf("admin_list_groups: expected admin, timeout", 0);
+    opts = admin_opts(a, RD_KAFKA_ADMIN_OP_LISTCONSUMERGROUPS, timeout, err, sizeof err);
+    if (!opts)
+        return errorf("admin_list_groups", err);
+    rd_kafka_ListConsumerGroups(a->rk, opts, a->queue);
+    rd_kafka_AdminOptions_destroy(opts);
+    ev = admin_wait(a, timeout, "admin_list_groups", &fail);
+    if (!ev)
+        return fail;
+    if (rd_kafka_event_type(ev) != RD_KAFKA_EVENT_LISTCONSUMERGROUPS_RESULT) {
+        rd_kafka_event_destroy(ev);
+        return errorf("admin_list_groups: unexpected event", 0);
+    } else {
+        const rd_kafka_ConsumerGroupListing_t** groups;
+        const rd_kafka_error_t** errors;
+        size_t count = 0, ecount = 0, i;
+        aura_v* rows;
+        aura_v out;
+        groups = rd_kafka_ListConsumerGroups_result_valid(rd_kafka_event_ListConsumerGroups_result(ev),
+                                                          &count);
+        errors =
+            rd_kafka_ListConsumerGroups_result_errors(rd_kafka_event_ListConsumerGroups_result(ev), &ecount);
+        rows = malloc(sizeof *rows * (count + ecount ? count + ecount : 1));
+        if (!rows) {
+            rd_kafka_event_destroy(ev);
+            return errorf("admin_list_groups: out of memory", 0);
+        }
+        for (i = 0; i < count; ++i) {
+            aura_v f[6];
+            const char* id = rd_kafka_ConsumerGroupListing_group_id(groups[i]);
+            f[0] = g_host->make_string(id ? id : "", id ? strlen(id) : 0);
+            {
+                const char* st =
+                    rd_kafka_consumer_group_state_name(rd_kafka_ConsumerGroupListing_state(groups[i]));
+                const char* gt =
+                    rd_kafka_consumer_group_type_name(rd_kafka_ConsumerGroupListing_type(groups[i]));
+                f[1] = g_host->make_string(st, strlen(st));
+                f[2] = g_host->make_string(gt, strlen(gt));
+            }
+            f[3] = g_host->make_int((int64_t)rd_kafka_ConsumerGroupListing_is_simple_consumer_group(groups[i]));
+            f[4] = g_host->make_int(0);
+            f[5] = g_host->make_string("", 0);
+            rows[i] = g_host->make_vector(f, 6);
+        }
+        for (i = 0; i < ecount; ++i) {
+            aura_v f[6];
+            const char* s = rd_kafka_error_string(errors[i]);
+            f[0] = g_host->make_string("", 0);
+            f[1] = g_host->make_string("", 0);
+            f[2] = g_host->make_string("", 0);
+            f[3] = g_host->make_int(0);
+            f[4] = g_host->make_int((int64_t)rd_kafka_error_code(errors[i]));
+            f[5] = g_host->make_string(s ? s : "", s ? strlen(s) : 0);
+            rows[count + i] = g_host->make_vector(f, 6);
+        }
+        out = g_host->make_list(rows, count + ecount);
+        free(rows);
+        rd_kafka_event_destroy(ev);
+        return out;
+    }
+}
+
+static aura_v k_admin_describe_group(const aura_v* args, size_t nargs) {
+    kadmin* a;
+    const char* group_p;
+    size_t group_len;
+    char group[256];
+    char err[512];
+    int64_t timeout = 30000;
+    rd_kafka_AdminOptions_t* opts;
+    rd_kafka_event_t* ev;
+    aura_v fail = 0;
+    if (nargs != 3 || !(a = admin_arg(args[0])) ||
+        g_host->string_data(args[1], &group_p, &group_len) != 0 || group_len == 0 ||
+        group_len >= sizeof group || g_host->as_int(args[2], &timeout) != 0)
+        return errorf("admin_describe_group: expected admin, group, timeout", 0);
+    memcpy(group, group_p, group_len);
+    group[group_len] = 0;
+    opts = admin_opts(a, RD_KAFKA_ADMIN_OP_DESCRIBECONSUMERGROUPS, timeout, err, sizeof err);
+    if (!opts)
+        return errorf("admin_describe_group", err);
+    {
+        const char* groups[1] = {group};
+        rd_kafka_DescribeConsumerGroups(a->rk, groups, 1, opts, a->queue);
+    }
+    rd_kafka_AdminOptions_destroy(opts);
+    ev = admin_wait(a, timeout, "admin_describe_group", &fail);
+    if (!ev)
+        return fail;
+    if (rd_kafka_event_type(ev) != RD_KAFKA_EVENT_DESCRIBECONSUMERGROUPS_RESULT) {
+        rd_kafka_event_destroy(ev);
+        return errorf("admin_describe_group: unexpected event", 0);
+    } else {
+        const rd_kafka_ConsumerGroupDescription_t** descs;
+        size_t count = 0, j, mcount;
+        aura_v f[7];
+        const rd_kafka_ConsumerGroupDescription_t* d = 0;
+        descs = rd_kafka_DescribeConsumerGroups_result_groups(
+            rd_kafka_event_DescribeConsumerGroups_result(ev), &count);
+        if (count > 0)
+            d = descs[0];
+        if (!d) {
+            rd_kafka_event_destroy(ev);
+            return errorf("admin_describe_group: no description", 0);
+        }
+        {
+            const rd_kafka_error_t* e = rd_kafka_ConsumerGroupDescription_error(d);
+            f[0] = g_host->make_int(e ? (int64_t)rd_kafka_error_code(e) : 0);
+        }
+        {
+            const char* gid = rd_kafka_ConsumerGroupDescription_group_id(d);
+            f[1] = g_host->make_string(gid ? gid : "", gid ? strlen(gid) : 0);
+        }
+        {
+            const char* st = rd_kafka_consumer_group_state_name(rd_kafka_ConsumerGroupDescription_state(d));
+            f[2] = g_host->make_string(st, strlen(st));
+        }
+        {
+            const char* as = rd_kafka_ConsumerGroupDescription_partition_assignor(d);
+            f[3] = g_host->make_string(as ? as : "", as ? strlen(as) : 0);
+        }
+        mcount = rd_kafka_ConsumerGroupDescription_member_count(d);
+        f[4] = g_host->make_int((int64_t)mcount);
+        {
+            aura_v* members = malloc(sizeof *members * (mcount ? mcount : 1));
+            if (!members) {
+                rd_kafka_event_destroy(ev);
+                return errorf("admin_describe_group: out of memory", 0);
+            }
+            for (j = 0; j < mcount; ++j) {
+                const rd_kafka_MemberDescription_t* m = rd_kafka_ConsumerGroupDescription_member(d, j);
+                const char* cid = rd_kafka_MemberDescription_client_id(m);
+                const char* mid = rd_kafka_MemberDescription_consumer_id(m);
+                const char* host = rd_kafka_MemberDescription_host(m);
+                aura_v mf[3];
+                mf[0] = g_host->make_string(cid ? cid : "", cid ? strlen(cid) : 0);
+                mf[1] = g_host->make_string(mid ? mid : "", mid ? strlen(mid) : 0);
+                mf[2] = g_host->make_string(host ? host : "", host ? strlen(host) : 0);
+                members[j] = g_host->make_vector(mf, 3);
+            }
+            f[5] = g_host->make_list(members, mcount);
+            free(members);
+        }
+        {
+            const rd_kafka_error_t* e = rd_kafka_ConsumerGroupDescription_error(d);
+            const char* s = e ? rd_kafka_error_string(e) : "";
+            f[6] = g_host->make_string(s ? s : "", s ? strlen(s) : 0);
+        }
+        {
+            aura_v out = g_host->make_vector(f, 7);
+            rd_kafka_event_destroy(ev);
+            return out;
+        }
+    }
+}
+
+/* ── transactional producer (issue #12) ──────────────────────────────── */
+
+static aura_v tx_error(rd_kafka_error_t* e, const char* who) {
+    aura_v out;
+    if (!e)
+        return g_host->make_int(0);
+    out = errorf(who, rd_kafka_error_string(e));
+    rd_kafka_error_destroy(e);
+    return out;
+}
+
+static aura_v k_tx_init(const aura_v* args, size_t nargs) {
+    kclient* k;
+    int64_t timeout = 60000;
+    if (nargs != 2 || !(k = client_arg(args[0])) || k->consumer ||
+        g_host->as_int(args[1], &timeout) != 0)
+        return errorf("tx_init: expected producer, timeout-ms", 0);
+    return tx_error(rd_kafka_init_transactions(k->rk, (int)timeout), "tx_init");
+}
+
+static aura_v k_tx_begin(const aura_v* args, size_t nargs) {
+    kclient* k;
+    if (nargs != 1 || !(k = client_arg(args[0])) || k->consumer)
+        return errorf("tx_begin: expected producer", 0);
+    return tx_error(rd_kafka_begin_transaction(k->rk), "tx_begin");
+}
+
+static aura_v k_tx_commit(const aura_v* args, size_t nargs) {
+    kclient* k;
+    int64_t timeout = 60000;
+    if (nargs != 2 || !(k = client_arg(args[0])) || k->consumer ||
+        g_host->as_int(args[1], &timeout) != 0)
+        return errorf("tx_commit: expected producer, timeout-ms", 0);
+    return tx_error(rd_kafka_commit_transaction(k->rk, (int)timeout), "tx_commit");
+}
+
+static aura_v k_tx_abort(const aura_v* args, size_t nargs) {
+    kclient* k;
+    int64_t timeout = 60000;
+    if (nargs != 2 || !(k = client_arg(args[0])) || k->consumer ||
+        g_host->as_int(args[1], &timeout) != 0)
+        return errorf("tx_abort: expected producer, timeout-ms", 0);
+    return tx_error(rd_kafka_abort_transaction(k->rk, (int)timeout), "tx_abort");
+}
+
+static aura_v k_tx_send_offsets(const aura_v* args, size_t nargs) {
+    kclient* p;
+    kclient* c;
+    int64_t timeout = 60000;
+    rd_kafka_topic_partition_list_t* assigned;
+    rd_kafka_topic_partition_list_t* offsets;
+    rd_kafka_consumer_group_metadata_t* md;
+    rd_kafka_error_t* e;
+    rd_kafka_resp_err_t rc;
+    int i;
+    aura_v out;
+    if (nargs != 3 || !(p = client_arg(args[0])) || p->consumer || !(c = client_arg(args[1])) ||
+        !c->consumer || g_host->as_int(args[2], &timeout) != 0)
+        return errorf("tx_send_offsets: expected producer, consumer, timeout-ms", 0);
+    assigned = 0;
+    rc = rd_kafka_assignment(c->rk, &assigned);
+    if (rc != RD_KAFKA_RESP_ERR_NO_ERROR || !assigned) {
+        if (assigned)
+            rd_kafka_topic_partition_list_destroy(assigned);
+        return errorf("tx_send_offsets: assignment", rd_kafka_err2str(rc));
+    }
+    rc = rd_kafka_position(c->rk, assigned);
+    if (rc != RD_KAFKA_RESP_ERR_NO_ERROR) {
+        rd_kafka_topic_partition_list_destroy(assigned);
+        return errorf("tx_send_offsets: position", rd_kafka_err2str(rc));
+    }
+    offsets = rd_kafka_topic_partition_list_new(assigned->cnt);
+    for (i = 0; i < assigned->cnt; ++i) {
+        if (assigned->elems[i].offset >= 0) {
+            rd_kafka_topic_partition_t* t =
+                rd_kafka_topic_partition_list_add(offsets, assigned->elems[i].topic,
+                                                  assigned->elems[i].partition);
+            t->offset = assigned->elems[i].offset;
+        }
+    }
+    rd_kafka_topic_partition_list_destroy(assigned);
+    if (offsets->cnt == 0) {
+        rd_kafka_topic_partition_list_destroy(offsets);
+        return errorf("tx_send_offsets: no consumed offsets", 0);
+    }
+    md = rd_kafka_consumer_group_metadata(c->rk);
+    if (!md) {
+        rd_kafka_topic_partition_list_destroy(offsets);
+        return errorf("tx_send_offsets: consumer has no group metadata", 0);
+    }
+    e = rd_kafka_send_offsets_to_transaction(p->rk, offsets, md, (int)timeout);
+    rd_kafka_consumer_group_metadata_destroy(md);
+    rd_kafka_topic_partition_list_destroy(offsets);
+    out = tx_error(e, "tx_send_offsets");
+    return out;
+}
+
 static void publish(void (*reg)(const aura_prim_desc*), const char* name, const char* sig, uint32_t effects,
                     uint32_t flags, aura_v (*fn)(const aura_v*, size_t)) {
     aura_prim_desc d;
@@ -748,5 +1436,30 @@ int aura_ext_init(const aura_host_api* host, void (*reg)(const aura_prim_desc*))
     publish(reg, "mock_bootstraps", "(Handle:kafka-mock) -> String", 0, 0, k_mock_bootstraps);
     publish(reg, "mock_topic", "(Handle:kafka-mock String Int) -> Int", 0, 0, k_mock_topic);
     publish(reg, "mock_push_errors", "(Handle:kafka-mock Int Int Int) -> Int", 0, 0, k_mock_push_errors);
+    publish(reg, "admin_new", "(String) -> Handle:kafka-admin", 0, 0, k_admin_new);
+    publish(reg, "admin_create_topic",
+            "(Handle:kafka-admin String Int Int String Int) -> List", AURA_EXT_EFFECT_NETWORK,
+            AURA_EXT_BLOCKING, k_admin_create_topic);
+    publish(reg, "admin_delete_topic", "(Handle:kafka-admin String Int) -> List", AURA_EXT_EFFECT_NETWORK,
+            AURA_EXT_BLOCKING, k_admin_delete_topic);
+    publish(reg, "admin_alter_config",
+            "(Handle:kafka-admin String String String Int) -> List", AURA_EXT_EFFECT_NETWORK,
+            AURA_EXT_BLOCKING, k_admin_alter_config);
+    publish(reg, "admin_describe_config",
+            "(Handle:kafka-admin String String Int) -> List", AURA_EXT_EFFECT_NETWORK,
+            AURA_EXT_BLOCKING, k_admin_describe_config);
+    publish(reg, "admin_list_groups", "(Handle:kafka-admin Int) -> List", AURA_EXT_EFFECT_NETWORK,
+            AURA_EXT_BLOCKING, k_admin_list_groups);
+    publish(reg, "admin_describe_group", "(Handle:kafka-admin String Int) -> List",
+            AURA_EXT_EFFECT_NETWORK, AURA_EXT_BLOCKING, k_admin_describe_group);
+    publish(reg, "tx_init", "(Handle:kafka Int) -> Int", AURA_EXT_EFFECT_NETWORK, AURA_EXT_BLOCKING,
+            k_tx_init);
+    publish(reg, "tx_begin", "(Handle:kafka) -> Int", AURA_EXT_EFFECT_NETWORK, 0, k_tx_begin);
+    publish(reg, "tx_commit", "(Handle:kafka Int) -> Int", AURA_EXT_EFFECT_NETWORK, AURA_EXT_BLOCKING,
+            k_tx_commit);
+    publish(reg, "tx_abort", "(Handle:kafka Int) -> Int", AURA_EXT_EFFECT_NETWORK, AURA_EXT_BLOCKING,
+            k_tx_abort);
+    publish(reg, "tx_send_offsets", "(Handle:kafka Handle:kafka Int) -> Int", AURA_EXT_EFFECT_NETWORK,
+            AURA_EXT_BLOCKING, k_tx_send_offsets);
     return 0;
 }

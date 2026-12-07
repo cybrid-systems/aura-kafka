@@ -34,12 +34,15 @@ jobs:
           curl -fsSL "$AURA_HEADERS/include/aura_ext.h" -o "$AURA_INCLUDE/aura_ext.h"
           curl -fsSL "$AURA_HEADERS/lib/aura_value_abi.h" -o "$AURA_INCLUDE/../lib/aura_value_abi.h"
           native/build.sh
-      - name: tests (mock cluster), artifact lock/signature/load, 100k × 1 KiB bench
+      - name: tests (mock cluster), schema registry, artifact lock/signature/load, bench
         env:
           AURA_KAFKA_BENCH: "1"
         run: |
           aura --version || true
-          ./run-tests.sh
+          python3 ci/mock_schema_registry.py --port 18081 &
+          sr=$!
+          trap 'kill $sr 2>/dev/null || true' EXIT
+          SCHEMA_REGISTRY_URL=http://127.0.0.1:18081 ./run-tests.sh
 
   kafka:
     name: kafka ${{ matrix.kafka }}
@@ -53,6 +56,11 @@ jobs:
         image: apache/kafka:${{ matrix.kafka }}
         ports:
           - 9092:9092
+        env:
+          KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+          KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+          KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+          KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
         options: >-
           --health-cmd "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092"
           --health-interval 5s

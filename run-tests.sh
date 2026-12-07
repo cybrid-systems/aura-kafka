@@ -48,6 +48,17 @@ case "$out" in
 esac
 run client_test.aura
 run conf_test.aura
+if [ -n "${SCHEMA_REGISTRY_URL:-}" ]; then
+  run schema_registry_test.aura
+else
+  echo "skip schema_registry_test.aura: SCHEMA_REGISTRY_URL is not set"
+fi
+if [ -n "${KAFKA_BOOTSTRAP:-}" ]; then
+  run tx_test.aura
+  run admin_test.aura
+else
+  echo "skip tx_test.aura / admin_test.aura: KAFKA_BOOTSTRAP is not set (mock has no transactions/admin)"
+fi
 # issue #9: an application without [allow-native] is refused with a
 # queryable error that names the package and the fix.
 NOAPP=$(mktemp -d "${TMPDIR:-/tmp}/kafka-noallow.XXXXXX")

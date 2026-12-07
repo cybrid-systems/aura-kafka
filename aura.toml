@@ -1,10 +1,10 @@
 [package]
 name = "aura-kafka"
-version = "0.2.0"
+version = "0.3.0"
 aura = ">=0.3.9"
 license = "Apache-2.0"
 capabilities = ["network", "ffi"]
-exports = ["aura-kafka/kafka"]
+exports = ["aura-kafka/kafka", "aura-kafka/schema-registry"]
 
 # 经 aura_ext 绑定系统 librdkafka（动态链接，最低 2.0）。应用须在自己的
 # aura.toml 里写 [allow-native] aura-kafka = true。

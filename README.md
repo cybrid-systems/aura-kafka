@@ -51,6 +51,33 @@ aura-kafka = true      # 原生代码完全受信，跑在 Aura 沙箱之外
 
 配置项是 librdkafka 的原样属性（`("key" . "value")`）。消费错误作为 `((error . code) (message . text) (topic . …) (partition . …))` 混在结果里返回。
 
+### 事务、管理 API、Schema Registry
+
+```scheme
+;; 事务生产者（transactional.id 必填）；读端用 isolation.level=read_committed
+(define p (kafka:producer '(("bootstrap.servers" . "127.0.0.1:9092")
+                            ("transactional.id" . "billing-1")
+                            ("transaction.timeout.ms" . "10000"))))
+(kafka:tx-init p 30000)
+(kafka:tx-begin p)
+(kafka:send p "orders" #f "only-if-committed")
+(kafka:tx-commit p 30000)
+
+;; 管理 API：建题 / 改配置 / 查消费组
+(define a (kafka:admin '(("bootstrap.servers" . "127.0.0.1:9092"))))
+(kafka:admin-create-topic a "orders" 3 1 '(("cleanup.policy" . "compact")))
+(kafka:admin-alter-config a "topic" "orders" '(("cleanup.policy" . "delete")))
+(kafka:admin-groups a)
+
+;; Schema Registry（新模块）
+(require "aura-kafka/schema-registry" all:)
+(define sr (schema-registry:client "http://127.0.0.1:8081"))
+(schema-registry:register! sr "orders-value" "{\"type\":\"string\"}")
+(schema-registry:get-schema sr 1)
+```
+
+`tests/tx_test.aura` 在真实 broker 上验证 abort 对 `read_committed` 不可见、commit 恰好一次、`tx-send-offsets` 后同组从已提交位点继续；`tests/admin_test.aura` 建题、改 `cleanup.policy`、列/查消费组、删题。Schema Registry 的协议测试在 `tests/schema_registry_test.aura`，CI 用 `ci/mock_schema_registry.py`。
+
 ### 压缩、SASL、幂等
 
 ```scheme
@@ -88,6 +115,16 @@ aura-kafka = true      # 原生代码完全受信，跑在 Aura 沙箱之外
 | `(kafka:close h)` | 关闭（消费者会先离开消费组） |
 | `(kafka:mock-cluster n)` / `(kafka:mock-bootstraps m)` / `(kafka:mock-topic m topic parts)` | 测试用 mock 集群 |
 | `(kafka:mock-push-errors m api-key count error-code)` | 测试用：让接下来 count 个协议请求失败（Produce=0） |
+| `(kafka:admin conf)` | 管理 API 句柄（`kafka:close` 关闭） |
+| `(kafka:admin-create-topic a topic parts replication [configs] [timeout])` | 建题；返回 `((error . code) (topic . name) (message . text))` 列表 |
+| `(kafka:admin-delete-topic a topic [timeout])` | 删题 |
+| `(kafka:admin-alter-config a type name configs [timeout])` | 改配置（type: `"topic"` / `"broker"` / `"group"`） |
+| `(kafka:admin-describe-config a type name [timeout])` | 查配置，返回每个资源的 configs alist |
+| `(kafka:admin-groups a [timeout])` | 列消费组（group / state / type / simple） |
+| `(kafka:admin-describe-group a group [timeout])` | 查消费组状态、assignor、成员 |
+| `(kafka:tx-init p [timeout])` | 初始化事务生产者（conf 需 `transactional.id`） |
+| `(kafka:tx-begin p)` / `(kafka:tx-commit p [timeout])` / `(kafka:tx-abort p [timeout])` | 事务边界 |
+| `(kafka:tx-send-offsets p c [timeout])` | 把消费者当前位点放进同一事务 |
 
 ## 预编译制品与验签
 
@@ -117,7 +154,7 @@ KAFKA_SASL=1 KAFKA_BOOTSTRAP=127.0.0.1:9093 \
   KAFKA_SASL_USERNAME=admin KAFKA_SASL_PASSWORD=admin-secret ./run-tests.sh   # 只跑 SASL
 ```
 
-`run-tests.sh` 会在临时目录建一个依赖本仓库（path 依赖 + `[allow-native]`）的应用再运行测试；`tests/artifact_test.sh` 另建本地索引，验证 `aura add` 的下载、sha256、ed25519 验签、`aura.lock` 和实际加载。制品测试需要 `patchelf`、`openssl`、`jq`、`zstd`。CI 跑 mock 集群、Kafka 3.7 / 3.9 两个 broker，以及 Kafka 3.9.1 的 SASL_PLAINTEXT/PLAIN。
+`run-tests.sh` 会在临时目录建一个依赖本仓库（path 依赖 + `[allow-native]`）的应用再运行测试；`tests/artifact_test.sh` 另建本地索引，验证 `aura add` 的下载、sha256、ed25519 验签、`aura.lock` 和实际加载。制品测试需要 `patchelf`、`openssl`、`jq`、`zstd`。`KAFKA_BOOTSTRAP` 设置时额外跑事务与管理 API 测试；`SCHEMA_REGISTRY_URL` 设置时跑 Schema Registry 测试。CI 跑 mock 集群（含 mock schema registry）、Kafka 3.7 / 3.9 两个 broker（含事务/管理），以及 Kafka 3.9.1 的 SASL_PLAINTEXT/PLAIN。
 
 10 万条 × 1 KiB，mock 集群 64 分区，解释器（x86-64，8 核，Aura main ab9f0566a）：
 
@@ -141,7 +178,7 @@ KAFKA_SASL=1 KAFKA_BOOTSTRAP=127.0.0.1:9093 \
 - bytes 类型的 key / value 发送时先转十六进制。
 - Aura 还没把解包后的原生库路径交给 `ext:load`，应用用 `AURA_KAFKA_EXT` 指定缓存里的 `.so`（制品本身已按 lock 验签）。
 - mock 集群每个分区最多保留 5 MiB，超过会丢最早的消息；离开消费组的成员要等 session 超时才被移除（测试里设了 `session.timeout.ms=6000`）。
-- 事务生产者、Schema Registry、管理 API 不在本版本（见 #12）。
+
 
 ## 许可
 

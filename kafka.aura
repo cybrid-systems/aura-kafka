@@ -37,6 +37,12 @@
 ;   (kafka:batch-count batch)     messages in a packed batch
 ;   (kafka:unpack batch)          split a packed batch into message alists
 ;
+; Admin (#12): (kafka:admin conf) → handle; admin-create-topic,
+; admin-delete-topic, admin-alter-config, admin-describe-config,
+; admin-groups, admin-describe-group (all BLOCKING).
+; Transactions (#12): conf needs transactional.id; tx-init, tx-begin,
+; tx-commit, tx-abort, tx-send-offsets (BLOCKING except tx-begin).
+;
 ; Test helpers: (kafka:mock-cluster brokers) → mock, (kafka:mock-bootstraps m),
 ; (kafka:mock-topic m topic partitions) — librdkafka's in-process mock cluster;
 ; (kafka:mock-push-errors m api-key count error-code) fails the next requests
@@ -51,14 +57,20 @@
         kafka:flush kafka:delivered kafka:failed kafka:close kafka:version kafka:unpack
         kafka:mock-cluster kafka:mock-bootstraps kafka:mock-topic kafka:mock-push-errors
         kafka:queue-fd
-        kafka:poll-raw kafka:batch-count kafka:released kafka:zero-copy?)
+        kafka:poll-raw kafka:batch-count kafka:released kafka:zero-copy?
+        kafka:admin kafka:admin-create-topic kafka:admin-delete-topic kafka:admin-alter-config
+        kafka:admin-describe-config kafka:admin-groups kafka:admin-describe-group
+        kafka:tx-init kafka:tx-begin kafka:tx-commit kafka:tx-abort kafka:tx-send-offsets)
 
 (define ext #f)    ; alist name → procedure once loaded
 
 (define ext-names
   (list "version" "consumer_new" "poll" "commit" "producer_new" "send" "flush"
         "delivered" "failed" "queue_fd" "mock_cluster" "mock_bootstraps" "mock_topic"
-        "mock_push_errors" "poll_msgs" "released" "zero_copy"))
+        "mock_push_errors" "poll_msgs" "released" "zero_copy"
+        "admin_new" "admin_create_topic" "admin_delete_topic" "admin_alter_config"
+        "admin_describe_config" "admin_list_groups" "admin_describe_group"
+        "tx_init" "tx_begin" "tx_commit" "tx_abort" "tx_send_offsets"))
 
 (define (default-path)
   (let ((p (getenv "AURA_KAFKA_EXT")))
@@ -105,6 +117,78 @@
 ; (Produce is 0; NOT_LEADER_OR_FOLLOWER is 6)
 (define (kafka:mock-push-errors m api-key count error-code)
   (check ((fn "mock_push_errors") m api-key count error-code)))
+
+; ── admin (#12) ──────────────────────────────────────────────────────
+(define (configs->text conf)
+  (if (null? conf) ""
+      (apply string-append
+             (map (lambda (kv) (string-append (car kv) "=" (cdr kv) "\n")) conf))))
+(define (timeout-opt args default)
+  (if (pair? args) (car args) default))
+(define (topic-result r)
+  (list (cons 'error (vector-ref r 0)) (cons 'topic (vector-ref r 1))
+        (cons 'message (vector-ref r 2))))
+(define (config-entry c)
+  (list (cons 'name (vector-ref c 0)) (cons 'value (vector-ref c 1))
+        (cons 'source (vector-ref c 2)) (cons 'default (equal? 1 (vector-ref c 3)))
+        (cons 'sensitive (equal? 1 (vector-ref c 4)))
+        (cons 'read-only (equal? 1 (vector-ref c 5)))))
+(define (described-resource r)
+  (list (cons 'error (vector-ref r 0)) (cons 'resource-type (vector-ref r 1))
+        (cons 'resource-name (vector-ref r 2))
+        (cons 'configs (map config-entry (vector-ref r 3)))
+        (cons 'message (vector-ref r 4))))
+(define (altered-resource r)
+  (list (cons 'error (vector-ref r 0)) (cons 'resource-type (vector-ref r 1))
+        (cons 'resource-name (vector-ref r 2)) (cons 'message (vector-ref r 4))))
+(define (group-row r)
+  (list (cons 'group (vector-ref r 0)) (cons 'state (vector-ref r 1))
+        (cons 'type (vector-ref r 2)) (cons 'simple (equal? 1 (vector-ref r 3)))
+        (cons 'error (vector-ref r 4)) (cons 'message (vector-ref r 5))))
+(define (member-row m)
+  (list (cons 'client-id (vector-ref m 0)) (cons 'consumer-id (vector-ref m 1))
+        (cons 'host (vector-ref m 2))))
+
+; (kafka:admin conf) → admin handle; close with kafka:close
+(define (kafka:admin conf) (check ((fn "admin_new") (conf->text conf))))
+; → list of ((error . code) (topic . name) (message . text))
+(define (kafka:admin-create-topic a topic parts replication . opts)
+  (let ((conf (if (pair? opts) (car opts) '()))
+        (timeout (if (and (pair? opts) (pair? (cdr opts))) (cadr opts) 30000)))
+    (map topic-result
+         (check ((fn "admin_create_topic") a topic parts replication (configs->text conf) timeout)))))
+(define (kafka:admin-delete-topic a topic . opts)
+  (map topic-result (check ((fn "admin_delete_topic") a topic (timeout-opt opts 30000)))))
+; configs: alist ("name" . "value"); → per-resource ((error . code) ...)
+(define (kafka:admin-alter-config a type name conf . opts)
+  (map altered-resource
+       (check ((fn "admin_alter_config") a type name (configs->text conf) (timeout-opt opts 30000)))))
+(define (kafka:admin-describe-config a type name . opts)
+  (map described-resource
+       (check ((fn "admin_describe_config") a type name (timeout-opt opts 30000)))))
+(define (kafka:admin-groups a . opts)
+  (map group-row (check ((fn "admin_list_groups") a (timeout-opt opts 30000)))))
+(define (kafka:admin-describe-group a group . opts)
+  (let ((r (check ((fn "admin_describe_group") a group (timeout-opt opts 30000)))))
+    (list (cons 'error (vector-ref r 0)) (cons 'group (vector-ref r 1))
+          (cons 'state (vector-ref r 2)) (cons 'assignor (vector-ref r 3))
+          (cons 'members (vector-ref r 4))
+          (cons 'member-list (map member-row (vector-ref r 5)))
+          (cons 'message (vector-ref r 6)))))
+
+; ── transactions (#12) ────────────────────────────────────────────────
+; producer conf must name transactional.id; read_committed consumers see
+; only committed records.
+(define (kafka:tx-init p . timeout)
+  (check ((fn "tx_init") p (timeout-opt timeout 60000))) #t)
+(define (kafka:tx-begin p) (check ((fn "tx_begin") p)) #t)
+(define (kafka:tx-commit p . timeout)
+  (check ((fn "tx_commit") p (timeout-opt timeout 60000))) #t)
+(define (kafka:tx-abort p . timeout)
+  (check ((fn "tx_abort") p (timeout-opt timeout 60000))) #t)
+; commit the consumer's current positions inside the transaction
+(define (kafka:tx-send-offsets p c . timeout)
+  (check ((fn "tx_send_offsets") p c (timeout-opt timeout 60000))) #t)
 
 ; a key/value is a string (sent as is), bytes (hex on the way in, see
 ; native/ext.c and aura#5842) or #f (null)

@@ -1,0 +1,35 @@
+; tests/schema_registry_test.aura — REST client against SCHEMA_REGISTRY_URL.
+; CI starts ci/mock_schema_registry.py; a real registry works too.
+(require "std/string" all:)
+(require "aura-kafka/schema-registry" all:)
+
+(define fails 0)
+(define (check name ok) (display (if ok "ok   " "FAIL ")) (display name) (newline) (unless ok (set! fails (+ fails 1))))
+(define (env name)
+  (let ((v (getenv name))) (if (and v (not (string=? v ""))) v #f)))
+(define url (env "SCHEMA_REGISTRY_URL"))
+(unless url
+  (display "FAIL SCHEMA_REGISTRY_URL is not set") (newline) (exit 1))
+
+(define schema "{\"type\":\"record\",\"name\":\"Order\",\"fields\":[{\"name\":\"id\",\"type\":\"long\"}]}")
+(define c (schema-registry:client url))
+(define id (schema-registry:register! c "orders-value" schema))
+(check "register returns id 1" (equal? id 1))
+(check "subjects contains orders-value"
+       (let ((s (schema-registry:subjects c))) (and (list? s) (= 1 (length (filter (lambda (x) (equal? x "orders-value")) s))))))
+(define versions (schema-registry:versions c "orders-value"))
+(check "versions is [1]" (equal? versions (list 1)))
+(define got (schema-registry:get-schema c id))
+(check "get-schema returns the same schema" (equal? (hash-ref got "schema") schema))
+(define v (schema-registry:version c "orders-value" 1))
+(check "version 1 names subject/id" (and (equal? (hash-ref v "subject") "orders-value")
+                                          (equal? (hash-ref v "id") 1)))
+(define compat (schema-registry:compatibility c "orders-value"))
+(check "compatibility is BACKWARD" (equal? (hash-ref compat "compatibilityLevel") "BACKWARD"))
+(define cc (schema-registry:check-compatibility c "orders-value" schema))
+(check "check-compatibility is compatible" (equal? (hash-ref cc "is_compatible") #t))
+(define id2 (schema-registry:register! c "orders-value" schema))
+(check "second registration gets id 2" (equal? id2 2))
+(check "versions is [1 2]" (equal? (schema-registry:versions c "orders-value") (list 1 2)))
+(if (= fails 0) (display "ALL PASSED") (begin (display fails) (display " FAILED")))
+(newline)
