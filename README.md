@@ -99,6 +99,7 @@ aura-kafka = true      # 原生代码完全受信，跑在 Aura 沙箱之外
 AURA_INCLUDE=/path/to/aura/include RDKAFKA_INCLUDE=/usr/include \
   native/package.sh --target linux-arm64-gnu --dest dist
 python3 scripts/sign_artifact.py --key-file key.pem --url-base "$URL" dist/*.tar.zst
+python3 scripts/sign_index_line.py --key-file key.pem line.json   # 索引行 sig
 ```
 
 `aura add` 从索引取 `native` 条目，下载后比对 sha256、验签，写进 `aura.lock`；`aura run` 再按 lock 校验主机目标的制品。`tests/artifact_test.sh` 用临时 ed25519 密钥和本地索引走完整条链路（`aura add` → lock → 加载 → mock 生产），并验证篡改 sha256 / 签名会被拒绝。
