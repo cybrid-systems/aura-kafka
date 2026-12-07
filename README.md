@@ -51,6 +51,30 @@ aura-kafka = true      # 原生代码完全受信，跑在 Aura 沙箱之外
 
 配置项是 librdkafka 的原样属性（`("key" . "value")`）。消费错误作为 `((error . code) (message . text) (topic . …) (partition . …))` 混在结果里返回。
 
+### 压缩、SASL、幂等
+
+```scheme
+;; 压缩：gzip / lz4 / zstd / snappy，往返后 payload 不变
+(kafka:producer '(("bootstrap.servers" . "127.0.0.1:9092")
+                  ("compression.type" . "zstd")))
+
+;; 幂等生产者：重试不重复写入
+(kafka:producer '(("bootstrap.servers" . "127.0.0.1:9092")
+                  ("enable.idempotence" . "true")
+                  ("acks" . "all")))
+
+;; SASL PLAIN（SASL_PLAINTEXT）
+(kafka:consumer '(("bootstrap.servers" . "127.0.0.1:9093")
+                  ("group.id" . "billing")
+                  ("security.protocol" . "SASL_PLAINTEXT")
+                  ("sasl.mechanism" . "PLAIN")
+                  ("sasl.username" . "admin")
+                  ("sasl.password" . "admin-secret"))
+                '("orders"))
+```
+
+`tests/conf_test.aura` 在 mock 集群上跑四种压缩编码，并用 `kafka:mock-push-errors` 让前三个 Produce 请求失败（`NOT_LEADER_OR_FOLLOWER`），确认幂等生产者重试后仍只有 50 条。`tests/sasl_test.aura` 在 CI 的 Kafka 3.9.1 SASL_PLAINTEXT/PLAIN broker 上做一次生产 / 消费往返。
+
 ## 函数
 
 | 函数 | 说明 |
@@ -63,17 +87,36 @@ aura-kafka = true      # 原生代码完全受信，跑在 Aura 沙箱之外
 | `(kafka:delivered p)` / `(kafka:failed p)` | 投递报告计数 |
 | `(kafka:close h)` | 关闭（消费者会先离开消费组） |
 | `(kafka:mock-cluster n)` / `(kafka:mock-bootstraps m)` / `(kafka:mock-topic m topic parts)` | 测试用 mock 集群 |
+| `(kafka:mock-push-errors m api-key count error-code)` | 测试用：让接下来 count 个协议请求失败（Produce=0） |
+
+## 预编译制品与验签
+
+`native/package.sh` 产出 `aura-kafka-<version>-<target>.tar.zst`：里面的 `libaura_kafka_ext.so` 动态链接系统 `librdkafka.so.1`（`MANIFEST.json` 声明该 soname 与 ABI），不把 librdkafka 打进制品。目标为 `linux-x86_64-gnu`、`linux-arm64-gnu`。
+
+推 `v*` tag 会触发 `.github/workflows/release.yml`：两个目标各自构建、用 ed25519 签原始 SHA-256（`scripts/sign_artifact.py`），把 `.tar.zst`、`.sig.json` 和合并后的 `native-index.json` 上传到该 tag 的 GitHub Release。`native-index.json` 的每一项就是索引行 `native` 数组的元素（`target`、`url`、`sha256`、`sig`、`key`）。
+
+```sh
+AURA_INCLUDE=/path/to/aura/include RDKAFKA_INCLUDE=/usr/include \
+  native/package.sh --target linux-arm64-gnu --dest dist
+python3 scripts/sign_artifact.py --key-file key.pem --url-base "$URL" dist/*.tar.zst
+```
+
+`aura add` 从索引取 `native` 条目，下载后比对 sha256、验签，写进 `aura.lock`；`aura run` 再按 lock 校验主机目标的制品。`tests/artifact_test.sh` 用临时 ed25519 密钥和本地索引走完整条链路（`aura add` → lock → 加载 → mock 生产），并验证篡改 sha256 / 签名会被拒绝。
+
+当前 Aura 还没把解包后的 `.so` 路径传给 `ext:load`，应用需用 `AURA_KAFKA_EXT` 指向缓存里的 `libaura_kafka_ext.so`；测试脚本会从 `~/.aura/pkg` 找到它。
 
 ## 测试与性能
 
 ```sh
-AURA_INCLUDE=… native/build.sh
-./run-tests.sh                                   # 解包单测 + mock 集群客户端测试 + 无授权被拒
+AURA_INCLUDE=… RDKAFKA_INCLUDE=/usr/include native/build.sh
+./run-tests.sh                                   # 解包 / 客户端 / conf / 制品验签加载 / 无 [allow-native] 被拒
 KAFKA_BOOTSTRAP=127.0.0.1:9092 ./run-tests.sh   # 客户端测试改连真实 broker
 AURA_KAFKA_BENCH=1 ./run-tests.sh               # 再加 10 万条 × 1 KiB 吞吐
+KAFKA_SASL=1 KAFKA_BOOTSTRAP=127.0.0.1:9093 \
+  KAFKA_SASL_USERNAME=admin KAFKA_SASL_PASSWORD=admin-secret ./run-tests.sh   # 只跑 SASL
 ```
 
-`run-tests.sh` 会在临时目录建一个依赖本仓库（path 依赖 + `[allow-native]`）的应用再运行测试。CI 跑 mock 集群和 Kafka 3.7 / 3.9 两个 broker。
+`run-tests.sh` 会在临时目录建一个依赖本仓库（path 依赖 + `[allow-native]`）的应用再运行测试；`tests/artifact_test.sh` 另建本地索引，验证 `aura add` 的下载、sha256、ed25519 验签、`aura.lock` 和实际加载。制品测试需要 `patchelf`、`openssl`、`jq`、`zstd`。CI 跑 mock 集群、Kafka 3.7 / 3.9 两个 broker，以及 Kafka 3.9.1 的 SASL_PLAINTEXT/PLAIN。
 
 10 万条 × 1 KiB，mock 集群 64 分区，解释器（x86-64，8 核，Aura main ab9f0566a）：
 
@@ -95,8 +138,9 @@ AURA_KAFKA_BENCH=1 ./run-tests.sh               # 再加 10 万条 × 1 KiB 吞�
 ## 现有限制
 
 - bytes 类型的 key / value 发送时先转十六进制。
-- 还没有预编译 / 签名的原生制品，需要本地编译；包管理器也还不会把解包后的原生库路径交给 `ext:load`，所以用 `AURA_KAFKA_EXT` 指定。
+- Aura 还没把解包后的原生库路径交给 `ext:load`，应用用 `AURA_KAFKA_EXT` 指定缓存里的 `.so`（制品本身已按 lock 验签）。
 - mock 集群每个分区最多保留 5 MiB，超过会丢最早的消息；离开消费组的成员要等 session 超时才被移除（测试里设了 `session.timeout.ms=6000`）。
+- 事务生产者、Schema Registry、管理 API 不在本版本（见 #12）。
 
 ## 许可
 

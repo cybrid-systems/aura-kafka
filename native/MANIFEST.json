@@ -1,0 +1,1 @@
+{"abi":1,"value_abi":4,"link":"dynamic","exports":[{"name":"aura_ext_init","sig":"(Ptr Ptr) -> Int"}],"libs":[{"soname":"librdkafka.so.1","min":"2.0.0"},{"soname":"libc.so.6","min":"2.34"}]}

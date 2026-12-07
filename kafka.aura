@@ -38,7 +38,9 @@
 ;   (kafka:unpack batch)          split a packed batch into message alists
 ;
 ; Test helpers: (kafka:mock-cluster brokers) → mock, (kafka:mock-bootstraps m),
-; (kafka:mock-topic m topic partitions) — librdkafka's in-process mock cluster.
+; (kafka:mock-topic m topic partitions) — librdkafka's in-process mock cluster;
+; (kafka:mock-push-errors m api-key count error-code) fails the next requests
+; (Produce is 0).
 
 (require "std/bytes" all:)
 (require "std/ffi" all:)
@@ -47,7 +49,8 @@
 
 (export kafka:load kafka:consumer kafka:poll kafka:commit kafka:producer kafka:send
         kafka:flush kafka:delivered kafka:failed kafka:close kafka:version kafka:unpack
-        kafka:mock-cluster kafka:mock-bootstraps kafka:mock-topic kafka:queue-fd
+        kafka:mock-cluster kafka:mock-bootstraps kafka:mock-topic kafka:mock-push-errors
+        kafka:queue-fd
         kafka:poll-raw kafka:batch-count kafka:released kafka:zero-copy?)
 
 (define ext #f)    ; alist name → procedure once loaded
@@ -55,7 +58,7 @@
 (define ext-names
   (list "version" "consumer_new" "poll" "commit" "producer_new" "send" "flush"
         "delivered" "failed" "queue_fd" "mock_cluster" "mock_bootstraps" "mock_topic"
-        "poll_msgs" "released" "zero_copy"))
+        "mock_push_errors" "poll_msgs" "released" "zero_copy"))
 
 (define (default-path)
   (let ((p (getenv "AURA_KAFKA_EXT")))
@@ -98,6 +101,10 @@
 (define (kafka:mock-cluster n) (check ((fn "mock_cluster") n)))
 (define (kafka:mock-bootstraps m) (check ((fn "mock_bootstraps") m)))
 (define (kafka:mock-topic m topic parts) (check ((fn "mock_topic") m topic parts)))
+; test helper: the next count requests of api-key fail with error-code
+; (Produce is 0; NOT_LEADER_OR_FOLLOWER is 6)
+(define (kafka:mock-push-errors m api-key count error-code)
+  (check ((fn "mock_push_errors") m api-key count error-code)))
 
 ; a key/value is a string (sent as is), bytes (hex on the way in, see
 ; native/ext.c and aura#5842) or #f (null)
@@ -118,7 +125,7 @@
 
 ; #(err partition offset timestamp topic key value) → message alist
 (define (msg->alist v)
-  (if (= (vector-ref v 0) 0)
+  (if (equal? (vector-ref v 0) 0)
       (list (cons 'topic (vector-ref v 4)) (cons 'partition (vector-ref v 1))
             (cons 'offset (vector-ref v 2)) (cons 'timestamp (vector-ref v 3))
             (cons 'key (vector-ref v 5)) (cons 'value (vector-ref v 6)))

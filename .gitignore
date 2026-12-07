@@ -8,3 +8,5 @@
 *.bin
 *~
 .DS_Store
+/dist/
+aura.lock.local

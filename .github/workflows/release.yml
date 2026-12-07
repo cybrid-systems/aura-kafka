@@ -1,0 +1,82 @@
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  AURA_HEADERS: https://raw.githubusercontent.com/cybrid-systems/aura/main
+
+jobs:
+  artifact:
+    name: ${{ matrix.target }}
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [linux-x86_64-gnu, linux-arm64-gnu]
+    env:
+      AURA_INCLUDE: ${{ runner.temp }}/aura/include
+      RDKAFKA_INCLUDE: /usr/include
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y librdkafka-dev zstd patchelf openssl jq gcc-aarch64-linux-gnu python3-pip
+          python3 -m pip install --user --quiet cryptography
+      - name: aura headers
+        run: |
+          mkdir -p "$AURA_INCLUDE" "$RUNNER_TEMP/aura/lib"
+          curl -fsSL "$AURA_HEADERS/include/aura_ext.h" -o "$AURA_INCLUDE/aura_ext.h"
+          curl -fsSL "$AURA_HEADERS/lib/aura_value_abi.h" -o "$RUNNER_TEMP/aura/lib/aura_value_abi.h"
+      - name: build artifact
+        run: native/package.sh --target "${{ matrix.target }}" --dest dist
+      - name: sign artifact
+        env:
+          AURA_KAFKA_SIGNING_KEY: ${{ secrets.AURA_KAFKA_SIGNING_KEY }}
+        run: |
+          python3 scripts/sign_artifact.py \
+            --url-base "https://github.com/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME" \
+            dist/*.tar.zst
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native-${{ matrix.target }}
+          path: dist/
+
+  publish:
+    name: upload release
+    needs: artifact
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: upload release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag=$GITHUB_REF_NAME
+          ls -l dist
+          jq -s 'sort_by(.target)' dist/*.sig.json > dist/native-index.json
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "release $tag exists; uploading missing assets only"
+          else
+            gh release create "$tag" --title "aura-kafka $tag" --generate-notes
+          fi
+          # gh release upload refuses an existing asset, which keeps a
+          # published artifact immutable; a failed upload is a real error.
+          gh release upload "$tag" dist/*.tar.zst dist/*.sig.json dist/native-index.json
+          gh release view "$tag" --json assets --jq '.assets[].name'

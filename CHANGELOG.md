@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.0（2026-12-07）
+
+- 预编译 / 签名制品（#6）：`native/package.sh` 构建 `linux-x86_64-gnu`、`linux-arm64-gnu` 的 `tar.zst`（`libaura_kafka_ext.so` + `MANIFEST.json`，动态依赖 `librdkafka.so.1`）；release workflow 用 ed25519 签制品原始 SHA-256 并上传 Release；`tests/artifact_test.sh` 验证 `aura add` 下载、sha256、验签、`aura.lock`、加载，以及篡改 sha256 / 签名被拒。
+- 压缩 / SASL / 幂等（#11）：`tests/conf_test.aura` 覆盖 gzip、lz4、zstd、snappy 往返，并用 `kafka:mock-push-errors` 注入 Produce 错误验证幂等生产者重试不重复；`tests/sasl_test.aura` 在 Kafka 3.9.1 SASL_PLAINTEXT/PLAIN 上做往返；CI 新增 SASL job。
+- 包管理全链路（#9）：`run-tests.sh` 断言 `aura.lock`、无 `[allow-native]` 时拒绝加载并给出可查询错误；artifact 测试走本地索引的 lock / 验签 / 加载。
+- 新增 `native/MANIFEST.json`、`native/package.sh`、`scripts/sign_artifact.py`、`ci/sasl-client.properties`。
+
 ## 0.1.0（2026-12-06）
 
 - librdkafka 绑定（aura_ext ABI 1）：消费者 / 消费组 / 批量 poll / 同步 commit，生产者 / flush / 投递报告。

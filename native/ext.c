@@ -696,6 +696,21 @@ static aura_v k_mock_topic(const aura_v* args, size_t nargs) {
     return g_host->make_int(0);
 }
 
+/* Tests: make the next cnt protocol requests of api_key fail with error-code.
+ * Produce is api_key 0; NOT_LEADER_OR_FOLLOWER is 6. Used by the idempotence
+ * test to force producer retries. */
+static aura_v k_mock_push_errors(const aura_v* args, size_t nargs) {
+    kmock* m;
+    int64_t api_key = 0, count = 0, code = 0, i;
+    if (nargs != 4 || !(m = mock_arg(args[0])) || g_host->as_int(args[1], &api_key) != 0 ||
+        g_host->as_int(args[2], &count) != 0 || g_host->as_int(args[3], &code) != 0 || count < 1 ||
+        count > 1000)
+        return errorf("mock_push_errors: expected mock cluster, api-key, count 1..1000, error-code", 0);
+    for (i = 0; i < count; ++i)
+        rd_kafka_mock_push_request_errors(m->mc, (int16_t)api_key, 1, (rd_kafka_resp_err_t)code);
+    return g_host->make_int(0);
+}
+
 static void publish(void (*reg)(const aura_prim_desc*), const char* name, const char* sig, uint32_t effects,
                     uint32_t flags, aura_v (*fn)(const aura_v*, size_t)) {
     aura_prim_desc d;
@@ -732,5 +747,6 @@ int aura_ext_init(const aura_host_api* host, void (*reg)(const aura_prim_desc*))
     publish(reg, "mock_cluster", "(Int) -> Handle:kafka-mock", 0, 0, k_mock_cluster);
     publish(reg, "mock_bootstraps", "(Handle:kafka-mock) -> String", 0, 0, k_mock_bootstraps);
     publish(reg, "mock_topic", "(Handle:kafka-mock String Int) -> Int", 0, 0, k_mock_topic);
+    publish(reg, "mock_push_errors", "(Handle:kafka-mock Int Int Int) -> Int", 0, 0, k_mock_push_errors);
     return 0;
 }
