@@ -970,6 +970,17 @@ static int resource_type_from(const char* s, size_t n, rd_kafka_ResourceType_t* 
     return 0;
 }
 
+static const char* group_type_name(rd_kafka_consumer_group_type_t t) {
+    switch (t) {
+    case RD_KAFKA_CONSUMER_GROUP_TYPE_CONSUMER:
+        return "consumer";
+    case RD_KAFKA_CONSUMER_GROUP_TYPE_CLASSIC:
+        return "classic";
+    default:
+        return "unknown";
+    }
+}
+
 static const char* resource_type_name(rd_kafka_ResourceType_t t) {
     switch (t) {
     case RD_KAFKA_RESOURCE_TOPIC:
@@ -1181,7 +1192,7 @@ static aura_v k_admin_list_groups(const aura_v* args, size_t nargs) {
                 const char* st =
                     rd_kafka_consumer_group_state_name(rd_kafka_ConsumerGroupListing_state(groups[i]));
                 const char* gt =
-                    rd_kafka_consumer_group_type_name(rd_kafka_ConsumerGroupListing_type(groups[i]));
+                    group_type_name(rd_kafka_ConsumerGroupListing_type(groups[i]));
                 f[1] = g_host->make_string(st, strlen(st));
                 f[2] = g_host->make_string(gt, strlen(gt));
             }
