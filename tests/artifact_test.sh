@@ -52,7 +52,7 @@ fi
 asig=$(sighex "$tmp/artifact.sig")
 # a clean source checkout at the version in aura.toml
 version=$(sed -n '/^\[package\]/,/^\[/s/^version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$ROOT/aura.toml" | head -1)
-( cd "$ROOT" && tar --exclude=.git --exclude=dist --exclude='*.so' --exclude=aura.lock.local -cf - . ) |
+( cd "$ROOT" && tar --exclude=.git --exclude=dist --exclude='*.so' --exclude=aura.lock.local --exclude=aura-headers -cf - . ) |
   ( cd "$tmp/src" && tar -xf - )
 ( cd "$tmp/src" && git init -q -b main && git add -A &&
   git -c user.name=t -c user.email=t@t commit -qm "artifact test" &&

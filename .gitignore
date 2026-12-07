@@ -10,3 +10,4 @@
 .DS_Store
 /dist/
 aura.lock.local
+aura-headers/

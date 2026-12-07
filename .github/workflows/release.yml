@@ -16,6 +16,7 @@ env:
 
 jobs:
   artifact:
+    if: startsWith(github.ref, 'refs/tags/v')
     name: ${{ matrix.target }}
     runs-on: ubuntu-24.04
     strategy:
@@ -23,7 +24,7 @@ jobs:
       matrix:
         target: [linux-x86_64-gnu, linux-arm64-gnu]
     env:
-      AURA_INCLUDE: ${{ runner.temp }}/aura/include
+      AURA_INCLUDE: ${{ github.workspace }}/aura-headers/include
       RDKAFKA_INCLUDE: /usr/include
     steps:
       - uses: actions/checkout@v4
@@ -36,9 +37,9 @@ jobs:
           python3 -m pip install --user --quiet cryptography
       - name: aura headers
         run: |
-          mkdir -p "$AURA_INCLUDE" "$RUNNER_TEMP/aura/lib"
+          mkdir -p "$AURA_INCLUDE" "$AURA_INCLUDE/../lib"
           curl -fsSL "$AURA_HEADERS/include/aura_ext.h" -o "$AURA_INCLUDE/aura_ext.h"
-          curl -fsSL "$AURA_HEADERS/lib/aura_value_abi.h" -o "$RUNNER_TEMP/aura/lib/aura_value_abi.h"
+          curl -fsSL "$AURA_HEADERS/lib/aura_value_abi.h" -o "$AURA_INCLUDE/../lib/aura_value_abi.h"
       - name: build artifact
         run: native/package.sh --target "${{ matrix.target }}" --dest dist
       - name: sign artifact
@@ -54,6 +55,7 @@ jobs:
           path: dist/
 
   publish:
+    if: startsWith(github.ref, 'refs/tags/v')
     name: upload release
     needs: artifact
     runs-on: ubuntu-24.04

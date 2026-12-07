@@ -17,7 +17,7 @@ jobs:
     name: mock cluster + bench
     runs-on: ubuntu-24.04
     env:
-      AURA_INCLUDE: ${{ runner.temp }}/aura/include
+      AURA_INCLUDE: ${{ github.workspace }}/aura-headers/include
       RDKAFKA_INCLUDE: /usr/include
       AURA_KAFKA_ARTIFACT: "1"
     steps:
@@ -30,9 +30,9 @@ jobs:
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
       - name: native build
         run: |
-          mkdir -p "$AURA_INCLUDE" "$RUNNER_TEMP/aura/lib"
+          mkdir -p "$AURA_INCLUDE" "$AURA_INCLUDE/../lib"
           curl -fsSL "$AURA_HEADERS/include/aura_ext.h" -o "$AURA_INCLUDE/aura_ext.h"
-          curl -fsSL "$AURA_HEADERS/lib/aura_value_abi.h" -o "$RUNNER_TEMP/aura/lib/aura_value_abi.h"
+          curl -fsSL "$AURA_HEADERS/lib/aura_value_abi.h" -o "$AURA_INCLUDE/../lib/aura_value_abi.h"
           native/build.sh
       - name: tests (mock cluster), artifact lock/signature/load, 100k × 1 KiB bench
         env:
@@ -59,7 +59,7 @@ jobs:
           --health-timeout 20s
           --health-retries 30
     env:
-      AURA_INCLUDE: ${{ runner.temp }}/aura/include
+      AURA_INCLUDE: ${{ github.workspace }}/aura-headers/include
       RDKAFKA_INCLUDE: /usr/include
       AURA_KAFKA_ARTIFACT: "0"
     steps:
@@ -72,9 +72,9 @@ jobs:
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
       - name: native build
         run: |
-          mkdir -p "$AURA_INCLUDE" "$RUNNER_TEMP/aura/lib"
+          mkdir -p "$AURA_INCLUDE" "$AURA_INCLUDE/../lib"
           curl -fsSL "$AURA_HEADERS/include/aura_ext.h" -o "$AURA_INCLUDE/aura_ext.h"
-          curl -fsSL "$AURA_HEADERS/lib/aura_value_abi.h" -o "$RUNNER_TEMP/aura/lib/aura_value_abi.h"
+          curl -fsSL "$AURA_HEADERS/lib/aura_value_abi.h" -o "$AURA_INCLUDE/../lib/aura_value_abi.h"
           native/build.sh
       - name: tests against the broker
         env:
@@ -85,7 +85,7 @@ jobs:
     name: kafka 3.9.1 SASL PLAIN
     runs-on: ubuntu-24.04
     env:
-      AURA_INCLUDE: ${{ runner.temp }}/aura/include
+      AURA_INCLUDE: ${{ github.workspace }}/aura-headers/include
       RDKAFKA_INCLUDE: /usr/include
     steps:
       - uses: actions/checkout@v4
@@ -97,9 +97,9 @@ jobs:
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
       - name: native build
         run: |
-          mkdir -p "$AURA_INCLUDE" "$RUNNER_TEMP/aura/lib"
+          mkdir -p "$AURA_INCLUDE" "$AURA_INCLUDE/../lib"
           curl -fsSL "$AURA_HEADERS/include/aura_ext.h" -o "$AURA_INCLUDE/aura_ext.h"
-          curl -fsSL "$AURA_HEADERS/lib/aura_value_abi.h" -o "$RUNNER_TEMP/aura/lib/aura_value_abi.h"
+          curl -fsSL "$AURA_HEADERS/lib/aura_value_abi.h" -o "$AURA_INCLUDE/../lib/aura_value_abi.h"
           native/build.sh
       - name: kafka 3.9.1 with SASL_PLAINTEXT (PLAIN)
         run: |
