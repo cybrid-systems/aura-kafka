@@ -19,11 +19,15 @@
 (define group (string-append "g-admin-" run-id))
 (define a (kafka:admin base))
 
+(define pre (try (kafka:admin-describe-config a "topic" "no-such-topic") (catch (e) (list (cons 'error e)))))
+(display "pre describe: ") (write pre) (newline)
 (define created (kafka:admin-create-topic a topic 2 1 (list (cons "cleanup.policy" "compact"))))
+(display "created: ") (write created) (newline)
 (check "create topic: one result" (= 1 (length created)))
 (check "create topic: no error" (and (pair? created) (= 0 (err (car created)))))
 (check "create topic: name echoed" (equal? (field (car created) 'topic) topic))
 (define again (kafka:admin-create-topic a topic 2 1 '()))
+(display "again: ") (write again) (newline)
 (check "duplicate create reports an error"
        (and (pair? again) (not (= 0 (err (car again))))
             (string? (field (car again) 'message))))
